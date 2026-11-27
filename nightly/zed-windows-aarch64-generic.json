@@ -1,0 +1,12 @@
+{
+  "version": "1.32.0+nightly.3548.ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf",
+  "channel": "nightly",
+  "os": "windows",
+  "arch": "aarch64",
+  "cpu": "generic",
+  "asset": "zed-windows-aarch64-generic-nightly.3548.exe",
+  "asset_sha256": "9239536b6adf510615534f19e611a7a90c4f17628bda5173efba0d7e6399f864",
+  "zed_commit": "ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf",
+  "patch_sha256": "0ef08ec718ae8e3e190a0183d49cf966d0c067b04a231aa0b8afc7d8d563d28f",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46053223859"
+}
