@@ -1,0 +1,12 @@
+{
+  "version": "1.30.2",
+  "channel": "stable",
+  "os": "macos",
+  "arch": "aarch64",
+  "cpu": "apple-m1",
+  "asset": "zed-macos-aarch64-apple-m1.dmg",
+  "asset_sha256": "ca3883d655e4fed3b55cf1062f21fad2e2f1b8c75135c70c3752848b524931cc",
+  "zed_commit": "610ea4b8de1c6e887f03563f067278002f41256e",
+  "patch_sha256": "0ef08ec718ae8e3e190a0183d49cf966d0c067b04a231aa0b8afc7d8d563d28f",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46053211637"
+}
