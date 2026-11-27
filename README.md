@@ -39,8 +39,9 @@ Zed (native build), every hour
  ├─ Detect the CPU (or read native_update.json)
  ├─ Official Zed API → newer stable version?
  │   or the installed build is for a different CPU?        no → nothing to do
- ├─ Does release vX.Y.Z here have zed-<os>-<arch>-<cpu>.json
- │   for that version and CPU?                              yes → download, verify SHA-256, install
+ ├─ Does the `builds` branch have vX.Y.Z/zed-<os>-<arch>-<cpu>.json
+ │   for that version and CPU?                              yes → download from release vX.Y.Z,
+ │                                                                verify SHA-256, install
  ├─ Is a run for that CPU in progress?                      yes → wait ("Building Zed Update…")
  ├─ Did the last run for that CPU fail on this version?     yes → error (retry with "Check for Updates")
  └─ Ask the request service (worker/) to dispatch the `build` workflow and wait
@@ -51,13 +52,16 @@ Zed (native build), every hour
 - It clones the official `vX.Y.Z` tag, applies `patches/`, adds `target-cpu`
   and packages with Zed's own bundle scripts (Inno installer on Windows,
   `.tar.gz` on Linux, `.dmg` on macOS), so installing works as usual.
+- The installer goes to release `vX.Y.Z` and its metadata (version, CPU,
+  SHA-256) to `vX.Y.Z/` in the `builds` branch, so releases only list
+  installers. The metadata is committed last: it marks the build as ready.
 - Every build embeds this repository, its CPU and the URL of the request
   service, so the installed version does the same on the next update. No
   GitHub credential is embedded: reads use the public API without
   authentication.
 - Duplicate builds are avoided: the client does nothing while a run is in
   progress, and the workflow uses `concurrency` per target and finishes in
-  seconds if the asset already exists.
+  seconds if the build is already published.
 - Only CPUs known to `rustc` are accepted.
 - The SSH `remote_server` is still downloaded from the official servers.
 

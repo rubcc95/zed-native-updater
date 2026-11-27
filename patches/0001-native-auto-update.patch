@@ -126,10 +126,10 @@ index 38324d5..f5e5119 100644
              this.status = AutoUpdateStatus::Installing {
 diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
 new file mode 100644
-index 0000000..59c5af5
+index 0000000..abd64cd
 --- /dev/null
 +++ b/crates/auto_update/src/native_release.rs
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,917 @@
 +use crate::{AutoUpdateStatus, AutoUpdater, ReleaseAsset, UpdateCheckType};
 +use anyhow::{Context as _, Result};
 +use gpui::{AsyncApp, Entity};
@@ -149,13 +149,15 @@ index 0000000..59c5af5
 +};
 +
 +const WORKFLOW_FILE: &str = "build.yml";
++const METADATA_BRANCH: &str = "builds";
 +const CONFIG_FILE_NAME: &str = "native_update.json";
 +// GitHub API calls are unauthenticated (60 per hour and IP), so polling is
 +// kept well below that.
 +const BUILD_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 +const DISPATCH_POLL_INTERVAL: Duration = Duration::from_secs(30);
 +// GitHub can take a while to list a freshly dispatched run, and a successful
-+// run can take a moment before its release assets become downloadable.
++// run can take a few minutes before its metadata is served (raw.githubusercontent.com
++// caches responses).
 +const MAX_DISPATCH_POLLS: usize = 20;
 +
 +/// Shown to the user even for automatic checks, because a remote build failure
@@ -357,6 +359,17 @@ index 0000000..59c5af5
 +        )
 +    }
 +
++    /// Metadata lives in the `builds` branch so releases only list the
++    /// installers. raw.githubusercontent.com is not rate limited like the API,
++    /// but it caches responses (404s included) for a few minutes.
++    fn metadata_url(&self, version: &Version) -> String {
++        format!(
++            "https://raw.githubusercontent.com/{}/{METADATA_BRANCH}/v{version}/{}.json",
++            self.repository,
++            self.asset_base_name()
++        )
++    }
++
 +    fn actions_url(&self) -> String {
 +        format!(
 +            "https://github.com/{}/actions/workflows/{WORKFLOW_FILE}",
@@ -379,7 +392,7 @@ index 0000000..59c5af5
 +        client: &Arc<HttpClientWithUrl>,
 +        version: &Version,
 +    ) -> Result<Option<BuildMetadata>> {
-+        let url = self.release_download_url(version, &format!("{}.json", self.asset_base_name()));
++        let url = self.metadata_url(version);
 +        let mut response = client.get(&url, AsyncBody::default(), true).await?;
 +        if response.status() == StatusCode::NOT_FOUND {
 +            return Ok(None);
@@ -507,8 +520,8 @@ index 0000000..59c5af5
 +        Ok(())
 +    }
 +
-+    /// Waits until the release for `version` contains a build for the
-+    /// configured CPU, requesting it from GitHub Actions when nobody has.
++    /// Waits until a build of `version` for the configured CPU is published,
++    /// requesting it from GitHub Actions when nobody has.
 +    pub(crate) async fn wait_for_build(
 +        &self,
 +        this: &Entity<AutoUpdater>,
@@ -521,6 +534,11 @@ index 0000000..59c5af5
 +        // run we requested can be told apart from older runs of the same title.
 +        let mut dispatched_after_run: Option<Option<u64>> = None;
 +        let mut dispatch_polls = 0;
++        // A run someone else started that this loop waited on. Its metadata can
++        // take a few minutes to show up through raw.githubusercontent.com's
++        // cache, so it gets a grace period before a new build is requested.
++        let mut waited_run: Option<u64> = None;
++        let mut waited_run_polls = 0;
 +
 +        loop {
 +            if let Some(metadata) = self.fetch_build_metadata(&client, version).await? {
@@ -556,7 +574,7 @@ index 0000000..59c5af5
 +                        dispatch_polls += 1;
 +                        if dispatch_polls > MAX_DISPATCH_POLLS {
 +                            return Err(NativeBuildError(format!(
-+                                "the native build of v{version} for {OS}-{ARCH}-{} did not publish its release asset, see {}",
++                                "the native build of v{version} for {OS}-{ARCH}-{} did not publish its metadata, see {}",
 +                                self.cpu,
 +                                self.actions_url()
 +                            ))
@@ -570,8 +588,17 @@ index 0000000..59c5af5
 +
 +            if let Some(run) = &latest_run {
 +                if run.is_active() {
++                    waited_run = Some(run.id);
 +                    self.set_building(this, version, Some(run.html_url.clone()), cx);
 +                    cx.background_executor().timer(BUILD_POLL_INTERVAL).await;
++                    continue;
++                }
++                if waited_run == Some(run.id)
++                    && run.conclusion.as_deref() == Some("success")
++                    && waited_run_polls < MAX_DISPATCH_POLLS
++                {
++                    waited_run_polls += 1;
++                    cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
 +                    continue;
 +                }
 +                if run.has_failed()
