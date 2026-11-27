@@ -1,0 +1,404 @@
+diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
+index b5e9d37..d7a9eda 100644
+--- a/crates/auto_update/src/native_release.rs
++++ b/crates/auto_update/src/native_release.rs
+@@ -153,9 +153,12 @@ impl NativeBuildConfig {
+             }
+         };
+ 
+-        let cpu = config_file
+-            .cpu
+-            .unwrap_or_else(|| embedded_cpu.to_string());
++        let cpu = match config_file.cpu {
++            Some(cpu) => cpu,
++            None => detect_cpu()
++                .await
++                .unwrap_or_else(|| embedded_cpu.to_string()),
++        };
+         anyhow::ensure!(is_valid_cpu_name(&cpu), "invalid cpu name {cpu:?}");
+         let repository = config_file
+             .repository
+@@ -224,7 +227,7 @@ impl NativeBuildConfig {
+             .uri(url)
+             .header("Accept", "application/vnd.github+json")
+             .header("X-GitHub-Api-Version", "2022-11-28")
+-            .header("User-Agent", "zed-native-builder")
++            .header("User-Agent", "zed-native-updater")
+             .follow_redirects(RedirectPolicy::FollowAll);
+         match &self.token {
+             Some(token) => request.header("Authorization", format!("Bearer {token}")),
+@@ -494,10 +497,365 @@ pub(crate) async fn verify_sha256(path: &Path, expected_sha256: &str) -> Result<
+     Ok(())
+ }
+ 
++/// Returns the LLVM `target-cpu` name for this machine, mirroring what
++/// `-C target-cpu=native` would pick, or `None` when it can't be determined.
++/// Detected on every check so that swapping the CPU switches builds as well.
++async fn detect_cpu() -> Option<String> {
++    let cpu = detect_cpu_for_platform().await?;
++    if is_valid_cpu_name(&cpu) {
++        log::info!("native auto-update: detected cpu {cpu}");
++        Some(cpu)
++    } else {
++        None
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++async fn detect_cpu_for_platform() -> Option<String> {
++    Some(x86_cpu::detect().to_string())
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++async fn detect_cpu_for_platform() -> Option<String> {
++    use util::ResultExt as _;
++    let output = util::command::new_command("sysctl")
++        .args(["-n", "machdep.cpu.brand_string"])
++        .output()
++        .await
++        .log_err()?;
++    apple_cpu_from_brand(&String::from_utf8_lossy(&output.stdout))
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
++async fn detect_cpu_for_platform() -> Option<String> {
++    use util::ResultExt as _;
++    let output = util::command::new_command("reg")
++        .args([
++            "query",
++            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
++            "/v",
++            "ProcessorNameString",
++        ])
++        .output()
++        .await
++        .log_err()?;
++    windows_arm_cpu_from_name(&String::from_utf8_lossy(&output.stdout)).map(ToOwned::to_owned)
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++async fn detect_cpu_for_platform() -> Option<String> {
++    use util::ResultExt as _;
++    let cpuinfo = smol::fs::read_to_string("/proc/cpuinfo").await.log_err()?;
++    arm_cpu_from_cpuinfo(&cpuinfo).map(ToOwned::to_owned)
++}
++
++#[cfg(not(any(
++    target_arch = "x86_64",
++    all(
++        target_arch = "aarch64",
++        any(target_os = "macos", target_os = "windows", target_os = "linux")
++    )
++)))]
++async fn detect_cpu_for_platform() -> Option<String> {
++    None
++}
++
++/// "Apple M3 Pro" -> "apple-m3". Chips newer than the newest one LLVM knows
++/// are supersets of it, so they map to that one.
++#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos")))]
++fn apple_cpu_from_brand(brand: &str) -> Option<String> {
++    const NEWEST_KNOWN_GENERATION: u32 = 4;
++    let digits: String = brand
++        .trim()
++        .strip_prefix("Apple M")?
++        .chars()
++        .take_while(char::is_ascii_digit)
++        .collect();
++    let generation: u32 = digits.parse().ok()?;
++    if generation == 0 {
++        return None;
++    }
++    Some(format!(
++        "apple-m{}",
++        generation.min(NEWEST_KNOWN_GENERATION)
++    ))
++}
++
++#[cfg(any(test, all(target_arch = "aarch64", target_os = "windows")))]
++fn windows_arm_cpu_from_name(processor_name: &str) -> Option<&'static str> {
++    processor_name.contains("Oryon").then_some("oryon-1")
++}
++
++/// Uses the first core listed. On big.LITTLE systems every core shares the
++/// same instruction set, and the first one is usually the smaller core.
++#[cfg(any(test, all(target_arch = "aarch64", target_os = "linux")))]
++fn arm_cpu_from_cpuinfo(cpuinfo: &str) -> Option<&'static str> {
++    fn parse_hex(value: &str) -> Option<u32> {
++        u32::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok()
++    }
++
++    let mut implementer = None;
++    let mut part = None;
++    for line in cpuinfo.lines() {
++        let Some((key, value)) = line.split_once(':') else {
++            continue;
++        };
++        match key.trim() {
++            "CPU implementer" if implementer.is_none() => implementer = parse_hex(value),
++            "CPU part" if part.is_none() => part = parse_hex(value),
++            _ => {}
++        }
++        if implementer.is_some() && part.is_some() {
++            break;
++        }
++    }
++
++    match (implementer?, part?) {
++        (0x41, 0xd03) => Some("cortex-a53"),
++        (0x41, 0xd04) => Some("cortex-a35"),
++        (0x41, 0xd05) => Some("cortex-a55"),
++        (0x41, 0xd07) => Some("cortex-a57"),
++        (0x41, 0xd08) => Some("cortex-a72"),
++        (0x41, 0xd09) => Some("cortex-a73"),
++        (0x41, 0xd0a) => Some("cortex-a75"),
++        (0x41, 0xd0b) => Some("cortex-a76"),
++        (0x41, 0xd0c) => Some("neoverse-n1"),
++        (0x41, 0xd0d) => Some("cortex-a77"),
++        (0x41, 0xd40) => Some("neoverse-v1"),
++        (0x41, 0xd41) => Some("cortex-a78"),
++        (0x41, 0xd44) => Some("cortex-x1"),
++        (0x41, 0xd46) => Some("cortex-a510"),
++        (0x41, 0xd47) => Some("cortex-a710"),
++        (0x41, 0xd48) => Some("cortex-x2"),
++        (0x41, 0xd49) => Some("neoverse-n2"),
++        (0x41, 0xd4f) => Some("neoverse-v2"),
++        (0x41, 0xd80) => Some("cortex-a520"),
++        (0x41, 0xd81) => Some("cortex-a720"),
++        (0x41, 0xd82) => Some("cortex-x4"),
++        (0x41, 0xd84) => Some("neoverse-v3"),
++        (0x41, 0xd8e) => Some("neoverse-n3"),
++        (0x51, 0x001) => Some("oryon-1"),
++        (0x61, 0x022 | 0x023 | 0x024 | 0x025 | 0x028 | 0x029) => Some("apple-m1"),
++        (0x61, 0x032 | 0x033 | 0x034 | 0x035 | 0x038 | 0x039) => Some("apple-m2"),
++        (0xc0, 0xac3) => Some("ampere1"),
++        (0xc0, 0xac4) => Some("ampere1a"),
++        _ => None,
++    }
++}
++
++#[cfg(target_arch = "x86_64")]
++mod x86_cpu {
++    use std::arch::x86_64::{CpuidResult, __cpuid};
++
++    const AVX512_CPUS: &[&str] = &[
++        "skylake-avx512",
++        "cascadelake",
++        "cannonlake",
++        "icelake-client",
++        "icelake-server",
++        "tigerlake",
++        "rocketlake",
++        "sapphirerapids",
++        "emeraldrapids",
++        "graniterapids",
++        "znver4",
++        "znver5",
++    ];
++
++    const AVX2_CPUS: &[&str] = &[
++        "haswell",
++        "broadwell",
++        "skylake",
++        "alderlake",
++        "raptorlake",
++        "meteorlake",
++        "arrowlake",
++        "arrowlake-s",
++        "lunarlake",
++        "pantherlake",
++        "znver1",
++        "znver2",
++        "znver3",
++    ];
++
++    pub(super) fn detect() -> &'static str {
++        // A known model is only trusted if the OS exposes its features too
++        // (hypervisors often hide AVX/AVX-512), otherwise the build would
++        // crash with illegal instructions.
++        model_cpu()
++            .filter(|cpu| features_available(cpu))
++            .unwrap_or_else(feature_level)
++    }
++
++    // `__cpuid` is `unsafe` on older toolchains and safe on newer ones.
++    #[allow(unused_unsafe)]
++    fn cpuid(leaf: u32) -> CpuidResult {
++        unsafe { __cpuid(leaf) }
++    }
++
++    fn model_cpu() -> Option<&'static str> {
++        let vendor_leaf = cpuid(0);
++        if vendor_leaf.eax < 1 {
++            return None;
++        }
++        let mut vendor = [0u8; 12];
++        vendor[0..4].copy_from_slice(&vendor_leaf.ebx.to_le_bytes());
++        vendor[4..8].copy_from_slice(&vendor_leaf.edx.to_le_bytes());
++        vendor[8..12].copy_from_slice(&vendor_leaf.ecx.to_le_bytes());
++
++        let signature = cpuid(1).eax;
++        let base_family = (signature >> 8) & 0xf;
++        let base_model = (signature >> 4) & 0xf;
++        let extended_family = (signature >> 20) & 0xff;
++        let extended_model = (signature >> 16) & 0xf;
++        let family = if base_family == 0xf {
++            base_family + extended_family
++        } else {
++            base_family
++        };
++        let model = if base_family == 0x6 || base_family == 0xf {
++            base_model | (extended_model << 4)
++        } else {
++            base_model
++        };
++
++        match &vendor {
++            b"GenuineIntel" if family == 0x6 => intel_cpu(model),
++            b"AuthenticAMD" => amd_cpu(family, model),
++            b"HygonGenuine" if family == 0x18 => Some("znver1"),
++            _ => None,
++        }
++    }
++
++    fn intel_cpu(model: u32) -> Option<&'static str> {
++        Some(match model {
++            0x3c | 0x3f | 0x45 | 0x46 => "haswell",
++            0x3d | 0x47 | 0x4f | 0x56 => "broadwell",
++            0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6 => "skylake",
++            0x55 => "skylake-avx512",
++            0x66 => "cannonlake",
++            0x7d | 0x7e => "icelake-client",
++            0x6a | 0x6c => "icelake-server",
++            0x8c | 0x8d => "tigerlake",
++            0xa7 => "rocketlake",
++            0x97 | 0x9a => "alderlake",
++            0xb7 | 0xba | 0xbf => "raptorlake",
++            0xaa | 0xac => "meteorlake",
++            0xc5 | 0xb5 => "arrowlake",
++            0xc6 => "arrowlake-s",
++            0xbd => "lunarlake",
++            0xcc => "pantherlake",
++            0x8f => "sapphirerapids",
++            0xcf => "emeraldrapids",
++            0xad | 0xae => "graniterapids",
++            0x5c | 0x5f => "goldmont",
++            0x7a => "goldmont-plus",
++            0x86 | 0x96 | 0x9c => "tremont",
++            0xbe => "gracemont",
++            _ => return None,
++        })
++    }
++
++    fn amd_cpu(family: u32, model: u32) -> Option<&'static str> {
++        Some(match family {
++            0x16 => "btver2",
++            0x17 => match model {
++                0x30..=0x3f | 0x47 | 0x60..=0x7f | 0x84..=0x87 | 0x90..=0xaf => "znver2",
++                _ => "znver1",
++            },
++            0x19 => match model {
++                0x10..=0x1f | 0x60..=0x7f | 0xa0..=0xaf => "znver4",
++                _ => "znver3",
++            },
++            0x1a => "znver5",
++            _ => return None,
++        })
++    }
++
++    fn features_available(cpu: &str) -> bool {
++        if AVX512_CPUS.contains(&cpu) {
++            is_x86_feature_detected!("avx512f")
++                && is_x86_feature_detected!("avx512bw")
++                && is_x86_feature_detected!("avx512vl")
++                && is_x86_feature_detected!("avx2")
++        } else if AVX2_CPUS.contains(&cpu) {
++            is_x86_feature_detected!("avx2")
++                && is_x86_feature_detected!("fma")
++                && is_x86_feature_detected!("bmi2")
++        } else {
++            is_x86_feature_detected!("sse4.2")
++        }
++    }
++
++    /// Fallback for unknown models: the highest x86-64 microarchitecture
++    /// level whose features are all available.
++    fn feature_level() -> &'static str {
++        if is_x86_feature_detected!("avx512f")
++            && is_x86_feature_detected!("avx512bw")
++            && is_x86_feature_detected!("avx512cd")
++            && is_x86_feature_detected!("avx512dq")
++            && is_x86_feature_detected!("avx512vl")
++            && is_x86_feature_detected!("avx2")
++            && is_x86_feature_detected!("fma")
++            && is_x86_feature_detected!("bmi2")
++        {
++            "x86-64-v4"
++        } else if is_x86_feature_detected!("avx")
++            && is_x86_feature_detected!("avx2")
++            && is_x86_feature_detected!("bmi1")
++            && is_x86_feature_detected!("bmi2")
++            && is_x86_feature_detected!("fma")
++            && is_x86_feature_detected!("lzcnt")
++            && is_x86_feature_detected!("movbe")
++            && is_x86_feature_detected!("f16c")
++        {
++            "x86-64-v3"
++        } else if is_x86_feature_detected!("sse4.2")
++            && is_x86_feature_detected!("popcnt")
++            && is_x86_feature_detected!("ssse3")
++            && is_x86_feature_detected!("cmpxchg16b")
++        {
++            "x86-64-v2"
++        } else {
++            "x86-64"
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_apple_cpu_from_brand() {
++        assert_eq!(apple_cpu_from_brand("Apple M1").as_deref(), Some("apple-m1"));
++        assert_eq!(
++            apple_cpu_from_brand("Apple M3 Pro\n").as_deref(),
++            Some("apple-m3")
++        );
++        assert_eq!(apple_cpu_from_brand("Apple M9 Max").as_deref(), Some("apple-m4"));
++        assert_eq!(apple_cpu_from_brand("Intel(R) Core(TM) i9"), None);
++    }
++
++    #[test]
++    fn test_windows_arm_cpu_from_name() {
++        assert_eq!(
++            windows_arm_cpu_from_name(
++                "ProcessorNameString    REG_SZ    Snapdragon(R) X Elite - X1E78100 - Qualcomm(R) Oryon(TM) CPU"
++            ),
++            Some("oryon-1")
++        );
++        assert_eq!(windows_arm_cpu_from_name("Microsoft SQ1"), None);
++    }
++
++    #[test]
++    fn test_arm_cpu_from_cpuinfo() {
++        let raspberry_pi_5 = "processor\t: 0\nBogoMIPS\t: 108.00\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x4\nCPU part\t: 0xd0b\n";
++        assert_eq!(arm_cpu_from_cpuinfo(raspberry_pi_5), Some("cortex-a76"));
++        let unknown = "CPU implementer\t: 0x99\nCPU part\t: 0x123\n";
++        assert_eq!(arm_cpu_from_cpuinfo(unknown), None);
++    }
++
+     #[test]
+     fn test_cpu_name_validation() {
+         assert!(is_valid_cpu_name("skylake"));
+@@ -511,7 +869,7 @@ mod tests {
+ 
+     #[test]
+     fn test_repository_validation() {
+-        assert!(is_valid_repository("owner/zed-native-builder"));
++        assert!(is_valid_repository("owner/zed-native-updater"));
+         assert!(!is_valid_repository("owner"));
+         assert!(!is_valid_repository("owner/name/extra"));
+         assert!(!is_valid_repository("owner/"));
