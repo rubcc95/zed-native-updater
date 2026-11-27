@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Validates the workflow inputs (they may come from anyone, through the
 # request service in worker.js), picks the runner and target triple, and
-# resolves the current Zed version of the channel, which is always the one
-# that gets built. Also works out where the build is published:
+# checks the current Zed version of the channel (LATEST_VERSION, downloaded
+# by the workflow), which is always the one that gets built. Also works out
+# where the build is published:
 #
 #   channel  zed ref         release   metadata (builds branch)     asset
 #   stable   tag vX.Y.Z      vX.Y.Z    vX.Y.Z/zed-<target>.json     zed-<target>.<ext>
@@ -31,7 +32,7 @@ case "$TARGET_OS-$TARGET_ARCH" in
     *) fail "unsupported os/arch combination: $TARGET_OS-$TARGET_ARCH" ;;
 esac
 
-version=$(curl -fsSL "https://cloud.zed.dev/releases/${CHANNEL}/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}" | jq -r .version)
+version=$LATEST_VERSION
 base="zed-${TARGET_OS}-${TARGET_ARCH}-${TARGET_CPU}"
 
 case "$CHANNEL" in

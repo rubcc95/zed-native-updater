@@ -45,6 +45,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# Installed builds read the name of the step that failed to decide whether to
+# request the build again: RETRYABLE_STEPS in native_release.rs (inside
+# native-auto-update.patch) lists them, so keep it in sync when renaming steps.
+# Downloads go in their own "Download ..." steps, which are retried, apart from
+# the work that would fail the same way again.
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -60,8 +65,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - id: latest
+        name: Download the latest Zed version
+        run: |
+          set -euo pipefail
+          version=$(curl -fsSL "https://cloud.zed.dev/releases/${CHANNEL}/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}" | jq -r .version)
+          # A single line; validate-inputs.sh checks the format.
+          echo "version=${version//$'\n'/ }" >> "$GITHUB_OUTPUT"
+
       - id: validate
         name: Validate inputs
+        env:
+          LATEST_VERSION: ${{ steps.latest.outputs.version }}
         run: bash scripts/validate-inputs.sh
 
       - id: existing
@@ -131,11 +146,19 @@ jobs:
       - name: Apply patch
         run: bash builder/scripts/apply-patch.sh zed builder/native-auto-update.patch
 
-      - name: Rust toolchain
+      - name: Download Rust toolchain
         working-directory: zed
         run: |
           rustup toolchain install
           rustup target add "$TRIPLE"
+          # The Linux remote server is built for musl.
+          if [[ "$TARGET_OS" == linux ]]; then
+            rustup target add "${TRIPLE%-gnu}-musl"
+          fi
+
+      - name: Check target CPU
+        working-directory: zed
+        run: |
           rustc --version
           if rustc --print cfg --target "$TRIPLE" -C "target-cpu=$TARGET_CPU" 2>&1 | grep -q "not a recognized processor"; then
             echo "::error::'$TARGET_CPU' is not a valid CPU for $TRIPLE with this rustc"
@@ -145,16 +168,69 @@ jobs:
       - name: Configure target-cpu
         run: bash builder/scripts/configure-cpu.sh zed
 
-      - name: Dependencies and bundle (Linux)
+      - name: Download dependencies (Linux)
+        if: runner.os == 'Linux'
+        working-directory: zed
+        run: |
+          ./script/linux
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 18
+          if [[ "$TARGET_ARCH" == aarch64 ]]; then
+            # For the compiler-rt builtins, see the bundle step. The SME
+            # routines are only in compiler-rt >= 19: the LLVM 18 jammy
+            # packages don't ship them, so we take only libclang-rt-19-dev and
+            # keep clang-18 as the compiler.
+            echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-19 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-19.list > /dev/null
+            sudo apt-get update
+            sudo apt-get install -y libclang-rt-19-dev
+          fi
+          ./script/download-wasi-sdk
+
+      - name: Download Inno Setup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      # The bundle scripts install these themselves when missing. The version
+      # and command are read from them; if they change, they just do it later.
+      - name: Download build tools
+        working-directory: zed
+        run: |
+          version=$(sed -n 's/^CARGO_ABOUT_VERSION="\([^"]*\)".*/\1/p' script/generate-licenses)
+          if [[ -n "$version" ]]; then
+            cargo install "cargo-about@$version"
+          else
+            echo "::warning::cargo-about version not found in script/generate-licenses"
+          fi
+          if [[ "$TARGET_OS" == macos ]]; then
+            install=$(grep -oE 'cargo install cargo-bundle .*' script/bundle-mac || true)
+            if [[ -n "$install" ]]; then
+              $install
+            else
+              echo "::warning::cargo-bundle install command not found in script/bundle-mac"
+            fi
+          fi
+
+      - name: Download crates
+        working-directory: zed
+        run: |
+          targets=(--target "$TRIPLE")
+          if [[ "$TARGET_OS" == linux ]]; then
+            targets+=(--target "${TRIPLE%-gnu}-musl")
+          fi
+          cargo fetch "${targets[@]}"
+
+      - name: Bundle (Linux)
         if: runner.os == 'Linux'
         working-directory: zed
         env:
           # No debug info: it doesn't affect performance and saves a lot of disk and link time.
           CARGO_PROFILE_RELEASE_DEBUG: "false"
         run: |
-          ./script/linux
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 18
           export CC=clang-18 CXX=clang++-18 LLD=/usr/bin/ld.lld-18
           if [[ "$TARGET_ARCH" == aarch64 ]]; then
             # The prebuilt libwebrtc has SME code (rotate_sme.o) that needs
@@ -162,13 +238,6 @@ jobs:
             # Ubuntu 20.04 setup adds a toolchain PPA); we link LLVM's
             # compiler-rt builtins statically instead, which also avoids
             # requiring a newer libgcc_s at runtime.
-            # The SME routines are only in compiler-rt >= 19: the LLVM 18 jammy
-            # packages don't ship them, so we take only libclang-rt-19-dev and
-            # keep clang-18 as the compiler.
-            echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-19 main" \
-              | sudo tee /etc/apt/sources.list.d/llvm-19.list > /dev/null
-            sudo apt-get update
-            sudo apt-get install -y libclang-rt-19-dev
             builtins=$(dpkg -L libclang-rt-19-dev | grep '/linux/libclang_rt\.builtins-aarch64\.a$' || true)
             [[ -n "$builtins" && -f "$builtins" ]] || { echo "::error::compiler-rt 19 builtins not found"; exit 1; }
             for sym in __arm_tpidr2_save __arm_tpidr2_restore; do
@@ -180,7 +249,6 @@ jobs:
               || { echo "::error::could not add compiler-rt to .cargo/bundle-config.toml"; exit 1; }
             tail -n 3 .cargo/bundle-config.toml
           fi
-          ./script/download-wasi-sdk
           ./script/bundle-linux --skip-sentry
           echo "BUNDLE_PATH=zed/target/release/zed-linux-$(uname -m).tar.gz" >> "$GITHUB_ENV"
 
@@ -202,7 +270,6 @@ jobs:
         shell: pwsh
         working-directory: zed
         run: |
-          cargo fetch
           ./script/bundle-windows.ps1 -Architecture $env:TARGET_ARCH
           "BUNDLE_PATH=zed/target/Zed-$($env:TARGET_ARCH).exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 

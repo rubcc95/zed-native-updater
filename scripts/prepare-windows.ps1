@@ -15,10 +15,7 @@ Write-Output "Visual Studio: $vsPath"
 
 # 2. Inno Setup builds the installer used by the auto-updater on Windows.
 $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-if (-not (Test-Path $iscc)) {
-    choco install innosetup -y --no-progress
-    if (-not (Test-Path $iscc)) { throw "Inno Setup could not be installed" }
-}
+if (-not (Test-Path $iscc)) { throw "Inno Setup was not found at $iscc" }
 
 # 3. makeAppx: the script adds a specific SDK version to PATH; if the runner
 #    doesn't have it, add the newest one available.
