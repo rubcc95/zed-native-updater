@@ -31,6 +31,8 @@ if [[ $# -ge 1 ]]; then
     exit 0
 fi
 
+# Diff against HEAD (the upstream tag), not the index: anything staged in the
+# checkout would otherwise be left out of the patch.
 git -C "$work" add --intent-to-add -- "${paths[@]}"
-git -C "$work" diff --binary -- "${paths[@]}" > "$patch_file"
+git -C "$work" diff HEAD --binary -- "${paths[@]}" > "$patch_file"
 echo "Generated $patch_file ($(wc -l < "$patch_file") lines) against $(git -C "$work" describe --tags)"
