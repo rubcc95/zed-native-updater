@@ -26,8 +26,9 @@ esac
 version=$(curl -fsSL "https://cloud.zed.dev/releases/stable/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}" | jq -r .version)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected response from the Zed API: '$version'"
 
-# The CPU list only depends on LLVM; the target's std is not needed.
-if ! rustc --print target-cpus --target "$triple" | awk 'NR > 1 { print $1 }' | grep -qxF "$TARGET_CPU"; then
+# Ask LLVM directly instead of matching `--print target-cpus`, which omits
+# aliases that are still accepted (e.g. apple-m1). The target's std is not needed.
+if rustc --print cfg --target "$triple" -C "target-cpu=$TARGET_CPU" 2>&1 | grep -q "not a recognized processor"; then
     fail "'$TARGET_CPU' is not a valid CPU for $triple (see rustc --print target-cpus --target $triple)"
 fi
 

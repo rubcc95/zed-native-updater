@@ -106,8 +106,10 @@ jobs:
           rustup toolchain install
           rustup target add "$TRIPLE"
           rustc --version
-          rustc --print target-cpus --target "$TRIPLE" | awk 'NR > 1 { print $1 }' | grep -qxF "$TARGET_CPU" \
-            || { echo "::error::'$TARGET_CPU' is not a valid CPU for $TRIPLE with this rustc"; exit 1; }
+          if rustc --print cfg --target "$TRIPLE" -C "target-cpu=$TARGET_CPU" 2>&1 | grep -q "not a recognized processor"; then
+            echo "::error::'$TARGET_CPU' is not a valid CPU for $TRIPLE with this rustc"
+            exit 1
+          fi
 
       - name: Configure target-cpu
         run: bash builder/scripts/configure-cpu.sh zed
