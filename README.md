@@ -153,6 +153,11 @@ used for Stable and Nightly; to update it for Nightly, start with
 
 ## Known limitations
 
+- While it waits for a build, Zed says it is **downloading** the update, with no
+  progress, instead of saying it is building it. This can last several hours.
+  It is deliberate: Zed has no "building" status, and adding one would mean
+  changing more of its existing code. The patch touches the upstream crates as
+  little as possible so that it is unlikely to conflict with new Zed versions.
 - Free runners have 4 vCPUs (3 on Apple Silicon): a build takes several hours
   (the job limit is 6 h).
 - Binaries are not signed: SmartScreen (Windows) or Gatekeeper (macOS) may
