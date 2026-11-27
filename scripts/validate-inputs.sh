@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Validates the workflow inputs (they may come from anyone holding the token),
+# Validates the workflow inputs (they may come from anyone, through the
+# request service in worker/),
 # picks the runner and target triple, and resolves the current stable Zed
 # version, which is always the one that gets built.
 set -euo pipefail

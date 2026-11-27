@@ -43,7 +43,7 @@ Zed (native build), every hour
  │   for that version and CPU?                              yes → download, verify SHA-256, install
  ├─ Is a run for that CPU in progress?                      yes → wait ("Building Zed Update…")
  ├─ Did the last run for that CPU fail on this version?     yes → error (retry with "Check for Updates")
- └─ Dispatch the `build` workflow and wait
+ └─ Ask the request service (worker/) to dispatch the `build` workflow and wait
 ```
 
 - The workflow only takes `os`, `arch` and `cpu`; it resolves the version
@@ -51,8 +51,10 @@ Zed (native build), every hour
 - It clones the official `vX.Y.Z` tag, applies `patches/`, adds `target-cpu`
   and packages with Zed's own bundle scripts (Inno installer on Windows,
   `.tar.gz` on Linux, `.dmg` on macOS), so installing works as usual.
-- Every build embeds this repository, its CPU and the dispatch token, so the
-  installed version does the same on the next update.
+- Every build embeds this repository, its CPU and the URL of the request
+  service, so the installed version does the same on the next update. No
+  GitHub credential is embedded: reads use the public API without
+  authentication.
 - Duplicate builds are avoided: the client does nothing while a run is in
   progress, and the workflow uses `concurrency` per target and finishes in
   seconds if the asset already exists.
@@ -75,10 +77,14 @@ To force a CPU, create `native_update.json` in Zed's config directory
 (`%APPDATA%\Zed` on Windows, `~/.config/zed` on Linux and macOS):
 
 ```json
-{ "cpu": "znver4", "repository": "rubcc95/zed-native-updater" }
+{
+  "cpu": "znver4",
+  "repository": "rubcc95/zed-native-updater",
+  "request_url": "https://zed-native-updater.rubcc95.workers.dev"
+}
 ```
 
-Both fields are optional. Names are LLVM's
+All fields are optional. Names are LLVM's
 (`rustc --print target-cpus --target <triple>`); **don't use `native`**, on
 GitHub it would mean the runner's CPU.
 
@@ -90,25 +96,32 @@ GitHub it would mean the runner's CPU.
    tokens):
    - *Repository access*: only this repository.
    - *Permissions*: **Actions: Read and write**. Nothing else.
-3. Store it as the repository secret `NATIVE_DISPATCH_TOKEN`
-   (Settings → Secrets and variables → Actions).
-4. Run the bootstrap builds by hand: Actions → **build** → *Run workflow* with
+3. Create a Cloudflare Worker (the free plan is enough) connected to this
+   repository, with `worker/` as its root directory, so every push redeploys
+   it. In its Settings → Variables and Secrets add:
+   - the **secret** `GITHUB_TOKEN` with the token above;
+   - if this is a fork, the variable `GITHUB_REPOSITORY` (`owner/name`).
+4. If this is a fork, store your worker's URL
+   (e.g. `https://zed-native-updater.<subdomain>.workers.dev`) as the
+   repository **variable** `NATIVE_REQUEST_URL`
+   (Settings → Secrets and variables → Actions → Variables). Without it,
+   builds use `https://zed-native-updater.rubcc95.workers.dev`.
+5. Run the bootstrap builds by hand: Actions → **build** → *Run workflow* with
    each `os`, `arch` and baseline `cpu` from the table above.
 
-## About the embedded token
+## The request service
 
-The token ships inside public binaries, so anyone can extract it. With
-**only** `Actions: read & write` on this repository the most it allows is
-dispatching builds (always of the current stable version), cancelling runs or
-disabling the workflow. It gives no access to the code, the secrets or the
-releases. If someone disables the workflow, re-enable it from the Actions tab.
+Installed builds ask for new builds with an unauthenticated
+`POST <request_url>/request` with `{"os", "arch", "cpu"}`. The worker checks
+the target and dispatches the workflow with the token, which only exists as a
+Worker secret and never leaves it. So anyone can request builds, as before,
+but nobody can use the token to cancel runs or disable the workflow.
 
-When the token expires, installed builds can still download builds but can't
-request new ones. To renew it: create a new token, update the secret and run a
-build by hand. That build carries the new token and clients get it with it.
+When the token expires, replace the `GITHUB_TOKEN` secret in the Worker's
+settings. Installed builds keep working; nothing has to be rebuilt.
 
-The `ZED_NATIVE_GITHUB_TOKEN` environment variable, if set, takes precedence
-over the embedded token.
+The free Workers plan allows 100,000 requests a day. Clients only call the
+worker when a build is missing, and status checks go straight to GitHub.
 
 ## When upstream breaks the patch
 

@@ -126,10 +126,10 @@ index 38324d5..f5e5119 100644
              this.status = AutoUpdateStatus::Installing {
 diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
 new file mode 100644
-index 0000000..d7a9eda
+index 0000000..59c5af5
 --- /dev/null
 +++ b/crates/auto_update/src/native_release.rs
-@@ -0,0 +1,878 @@
+@@ -0,0 +1,890 @@
 +use crate::{AutoUpdateStatus, AutoUpdater, ReleaseAsset, UpdateCheckType};
 +use anyhow::{Context as _, Result};
 +use gpui::{AsyncApp, Entity};
@@ -149,17 +149,17 @@ index 0000000..d7a9eda
 +};
 +
 +const WORKFLOW_FILE: &str = "build.yml";
-+const WORKFLOW_REF: &str = "main";
-+const TOKEN_ENVIRONMENT_VARIABLE: &str = "ZED_NATIVE_GITHUB_TOKEN";
 +const CONFIG_FILE_NAME: &str = "native_update.json";
++// GitHub API calls are unauthenticated (60 per hour and IP), so polling is
++// kept well below that.
 +const BUILD_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
-+const DISPATCH_POLL_INTERVAL: Duration = Duration::from_secs(15);
++const DISPATCH_POLL_INTERVAL: Duration = Duration::from_secs(30);
 +// GitHub can take a while to list a freshly dispatched run, and a successful
 +// run can take a moment before its release assets become downloadable.
-+const MAX_DISPATCH_POLLS: usize = 40;
++const MAX_DISPATCH_POLLS: usize = 20;
 +
 +/// Shown to the user even for automatic checks, because a remote build failure
-+/// needs action (fix the patch, re-run the workflow or provide a token).
++/// needs action (fix the patch or re-run the workflow).
 +#[derive(Debug)]
 +pub(crate) struct NativeBuildError(String);
 +
@@ -175,13 +175,16 @@ index 0000000..d7a9eda
 +struct ConfigFile {
 +    cpu: Option<String>,
 +    repository: Option<String>,
++    request_url: Option<String>,
 +}
 +
 +pub(crate) struct NativeBuildConfig {
 +    repository: String,
 +    cpu: String,
 +    running_build_cpu: String,
-+    token: Option<String>,
++    /// Service that dispatches the build workflow on behalf of clients, so
++    /// no GitHub credential has to be embedded in the binary.
++    request_url: Option<String>,
 +}
 +
 +#[derive(Debug, Deserialize)]
@@ -227,16 +230,9 @@ index 0000000..d7a9eda
 +    }
 +}
 +
-+#[derive(Serialize)]
-+struct DispatchRequest<'a> {
-+    #[serde(rename = "ref")]
-+    git_ref: &'a str,
-+    inputs: DispatchInputs<'a>,
-+}
-+
 +/// The workflow always builds the current stable version, so it is not sent.
 +#[derive(Serialize)]
-+struct DispatchInputs<'a> {
++struct BuildRequest<'a> {
 +    os: &'a str,
 +    arch: &'a str,
 +    cpu: &'a str,
@@ -250,6 +246,15 @@ index 0000000..d7a9eda
 +        && cpu
 +            .chars()
 +            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
++}
++
++fn is_valid_request_url(url: &str) -> bool {
++    url.strip_prefix("https://").is_some_and(|rest| {
++        !rest.is_empty()
++            && !rest
++                .chars()
++                .any(|character| character.is_whitespace() || character.is_control())
++    })
 +}
 +
 +fn is_valid_repository(repository: &str) -> bool {
@@ -300,17 +305,23 @@ index 0000000..d7a9eda
 +            "invalid repository {repository:?}, expected owner/name"
 +        );
 +
-+        let token = std::env::var(TOKEN_ENVIRONMENT_VARIABLE)
-+            .ok()
-+            .or_else(|| option_env!("ZED_NATIVE_GITHUB_TOKEN").map(ToOwned::to_owned))
-+            .map(|token| token.trim().to_string())
-+            .filter(|token| !token.is_empty());
++        let request_url = config_file
++            .request_url
++            .or_else(|| option_env!("ZED_NATIVE_REQUEST_URL").map(ToOwned::to_owned))
++            .map(|url| url.trim().trim_end_matches('/').to_string())
++            .filter(|url| !url.is_empty());
++        if let Some(url) = &request_url {
++            anyhow::ensure!(
++                is_valid_request_url(url),
++                "invalid request_url {url:?}, expected an https:// URL"
++            );
++        }
 +
 +        Ok(Some(Self {
 +            repository,
 +            cpu,
 +            running_build_cpu: embedded_cpu.to_string(),
-+            token,
++            request_url,
 +        }))
 +    }
 +
@@ -354,17 +365,13 @@ index 0000000..d7a9eda
 +    }
 +
 +    fn api_request(&self, method: Method, url: &str) -> Builder {
-+        let request = Builder::new()
++        Builder::new()
 +            .method(method)
 +            .uri(url)
 +            .header("Accept", "application/vnd.github+json")
 +            .header("X-GitHub-Api-Version", "2022-11-28")
 +            .header("User-Agent", "zed-native-updater")
-+            .follow_redirects(RedirectPolicy::FollowAll);
-+        match &self.token {
-+            Some(token) => request.header("Authorization", format!("Bearer {token}")),
-+            None => request,
-+        }
++            .follow_redirects(RedirectPolicy::FollowAll)
 +    }
 +
 +    async fn fetch_build_metadata(
@@ -461,29 +468,26 @@ index 0000000..d7a9eda
 +    }
 +
 +    async fn dispatch_build(&self, client: &Arc<HttpClientWithUrl>, version: &Version) -> Result<()> {
-+        if self.token.is_none() {
++        let Some(request_url) = &self.request_url else {
 +            return Err(NativeBuildError(format!(
-+                "v{version} has not been built for {OS}-{ARCH}-{} yet and {TOKEN_ENVIRONMENT_VARIABLE} is not set, so the build cannot be requested. Run the workflow manually at {}",
++                "v{version} has not been built for {OS}-{ARCH}-{} yet and no request_url is configured, so the build cannot be requested. Run the workflow manually at {}",
 +                self.cpu,
 +                self.actions_url()
 +            ))
 +            .into());
-+        }
-+        let url = format!(
-+            "https://api.github.com/repos/{}/actions/workflows/{WORKFLOW_FILE}/dispatches",
-+            self.repository
-+        );
-+        let payload = serde_json::to_string(&DispatchRequest {
-+            git_ref: WORKFLOW_REF,
-+            inputs: DispatchInputs {
-+                os: OS,
-+                arch: ARCH,
-+                cpu: &self.cpu,
-+            },
++        };
++        let url = format!("{request_url}/request");
++        let payload = serde_json::to_string(&BuildRequest {
++            os: OS,
++            arch: ARCH,
++            cpu: &self.cpu,
 +        })?;
-+        let request = self
-+            .api_request(Method::POST, &url)
++        let request = Builder::new()
++            .method(Method::POST)
++            .uri(&url)
 +            .header("Content-Type", "application/json")
++            // workers.dev rejects some default library user agents.
++            .header("User-Agent", "zed-native-updater")
 +            .body(AsyncBody::from(payload))?;
 +        let mut response = client.send(request).await?;
 +        let mut body = Vec::new();
@@ -997,6 +1001,14 @@ index 0000000..d7a9eda
 +        assert!(!is_valid_cpu_name("native"));
 +        assert!(!is_valid_cpu_name("skylake; rm -rf"));
 +        assert!(!is_valid_cpu_name("../znver4"));
++    }
++
++    #[test]
++    fn test_request_url_validation() {
++        assert!(is_valid_request_url("https://zed-native-updater.example.workers.dev"));
++        assert!(!is_valid_request_url("http://example.com"));
++        assert!(!is_valid_request_url("https://"));
++        assert!(!is_valid_request_url("https://exa mple.com"));
 +    }
 +
 +    #[test]

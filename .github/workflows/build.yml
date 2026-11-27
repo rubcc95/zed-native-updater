@@ -67,7 +67,10 @@ jobs:
       TRIPLE: ${{ needs.prepare.outputs.triple }}
       ZED_NATIVE_REPO: ${{ github.repository }}
       ZED_NATIVE_CPU: ${{ inputs.cpu }}
-      ZED_NATIVE_GITHUB_TOKEN: ${{ secrets.NATIVE_DISPATCH_TOKEN }}
+      # Build request service (worker/), embedded so installed builds can ask
+      # for new builds without holding any GitHub credential. Forks with their
+      # own worker can override it with the NATIVE_REQUEST_URL variable.
+      ZED_NATIVE_REQUEST_URL: ${{ vars.NATIVE_REQUEST_URL || 'https://zed-native-updater.rubcc95.workers.dev' }}
     defaults:
       run:
         shell: bash
