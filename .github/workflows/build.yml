@@ -126,15 +126,24 @@ jobs:
           sudo bash llvm.sh 18
           export CC=clang-18 CXX=clang++-18 LLD=/usr/bin/ld.lld-18
           if [[ "$TARGET_ARCH" == aarch64 ]]; then
-            # The prebuilt libwebrtc has SME code that needs __arm_tpidr2_save.
-            # Upstream gets it from a newer libgcc_s (their Ubuntu 20.04 setup
-            # adds a toolchain PPA); we link LLVM's compiler-rt builtins
-            # statically instead, which also avoids requiring a newer libgcc_s.
-            sudo apt-get install -y libclang-rt-18-dev
-            builtins=$(clang-18 --rtlib=compiler-rt -print-libgcc-file-name)
-            [[ -f "$builtins" ]] || { echo "::error::compiler-rt builtins not found at $builtins"; exit 1; }
-            llvm-nm-18 --defined-only "$builtins" 2>/dev/null | grep -q "__arm_tpidr2_save" \
-              || { echo "::error::$builtins does not define __arm_tpidr2_save"; exit 1; }
+            # The prebuilt libwebrtc has SME code (rotate_sme.o) that needs
+            # __arm_tpidr2_save. Upstream gets it from a newer libgcc_s (their
+            # Ubuntu 20.04 setup adds a toolchain PPA); we link LLVM's
+            # compiler-rt builtins statically instead, which also avoids
+            # requiring a newer libgcc_s at runtime.
+            # The SME routines are only in compiler-rt >= 19: the LLVM 18 jammy
+            # packages don't ship them, so we take only libclang-rt-19-dev and
+            # keep clang-18 as the compiler.
+            echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-19 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-19.list > /dev/null
+            sudo apt-get update
+            sudo apt-get install -y libclang-rt-19-dev
+            builtins=$(dpkg -L libclang-rt-19-dev | grep '/linux/libclang_rt\.builtins-aarch64\.a$' || true)
+            [[ -n "$builtins" && -f "$builtins" ]] || { echo "::error::compiler-rt 19 builtins not found"; exit 1; }
+            for sym in __arm_tpidr2_save __arm_tpidr2_restore; do
+              nm --defined-only "$builtins" 2>/dev/null | grep -qE " [TW] ${sym}\$" \
+                || { echo "::error::$builtins does not define $sym"; exit 1; }
+            done
             sed -i "s|^rustflags = \[\"-C\", \"target-cpu=${TARGET_CPU}\"\]$|rustflags = [\"-C\", \"target-cpu=${TARGET_CPU}\", \"-C\", \"link-arg=${builtins}\"]|" .cargo/bundle-config.toml
             grep -qF "link-arg=${builtins}" .cargo/bundle-config.toml \
               || { echo "::error::could not add compiler-rt to .cargo/bundle-config.toml"; exit 1; }
