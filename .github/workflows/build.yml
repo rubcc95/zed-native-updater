@@ -1,6 +1,8 @@
-name: build
-# Always builds the current stable Zed version, resolved in the prepare job.
-run-name: zed ${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.cpu }}
+name: Build
+# Always builds the current Zed version of the channel, resolved in the
+# prepare job. Installed builds look for their runs by this title, so stable
+# runs keep the title they had before nightly builds existed.
+run-name: zed ${{ inputs.channel == 'nightly' && 'nightly ' || '' }}${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.cpu }}
 
 on:
   workflow_dispatch:
@@ -19,6 +21,12 @@ on:
         description: LLVM CPU name (rustc --print target-cpus), e.g. skylake, znver4, apple-m1
         required: true
         type: string
+      channel:
+        description: Zed release channel
+        required: false
+        default: stable
+        type: choice
+        options: [stable, nightly]
 
 permissions:
   contents: write
@@ -26,13 +34,14 @@ permissions:
 # Only one run per target at a time. Later runs wait and finish in seconds
 # because the asset will already be published.
 concurrency:
-  group: zed-${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.cpu }}
+  group: zed-${{ inputs.channel || 'stable' }}-${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.cpu }}
   cancel-in-progress: false
 
 env:
   TARGET_OS: ${{ inputs.os }}
   TARGET_ARCH: ${{ inputs.arch }}
   TARGET_CPU: ${{ inputs.cpu }}
+  CHANNEL: ${{ inputs.channel || 'stable' }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
@@ -44,6 +53,10 @@ jobs:
       skip: ${{ steps.existing.outputs.skip }}
       runner: ${{ steps.validate.outputs.runner }}
       triple: ${{ steps.validate.outputs.triple }}
+      zed_ref: ${{ steps.validate.outputs.zed_ref }}
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+      metadata_path: ${{ steps.validate.outputs.metadata_path }}
+      asset_stem: ${{ steps.validate.outputs.asset_stem }}
     steps:
       - uses: actions/checkout@v4
 
@@ -65,6 +78,10 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TRIPLE: ${{ needs.prepare.outputs.triple }}
+      ZED_REF: ${{ needs.prepare.outputs.zed_ref }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      METADATA_PATH: ${{ needs.prepare.outputs.metadata_path }}
+      ASSET_STEM: ${{ needs.prepare.outputs.asset_stem }}
       ZED_NATIVE_REPO: ${{ github.repository }}
       ZED_NATIVE_CPU: ${{ inputs.cpu }}
       # Build request service (worker/), embedded so installed builds can ask
@@ -95,10 +112,20 @@ jobs:
         with:
           path: builder
 
-      - name: Clone Zed v${{ needs.prepare.outputs.version }}
+      # By tag for stable, by commit for nightly: the `nightly` tag moves
+      # twice a day, so it may no longer be the version resolved above.
+      - name: Clone Zed ${{ env.CHANNEL }} v${{ needs.prepare.outputs.version }}
         run: |
-          git clone --depth 1 --branch "v${VERSION}" https://github.com/zed-industries/zed zed
+          git init --quiet zed
+          git -C zed fetch --quiet --depth 1 https://github.com/zed-industries/zed "$ZED_REF"
+          git -C zed checkout --quiet FETCH_HEAD
           echo "ZED_COMMIT=$(git -C zed rev-parse HEAD)" >> "$GITHUB_ENV"
+          # What upstream does for its nightly builds: the bundle scripts and
+          # the app (name, icon, auto-update channel) follow this file.
+          if [[ "$CHANNEL" == nightly ]]; then
+            echo nightly > zed/crates/zed/RELEASE_CHANNEL
+          fi
+          echo "Channel: $(cat zed/crates/zed/RELEASE_CHANNEL), commit $(git -C zed rev-parse HEAD)"
 
       - name: Apply patches
         run: bash builder/scripts/apply-patches.sh zed builder/patches
@@ -181,7 +208,7 @@ jobs:
       - name: Create asset and metadata
         run: bash builder/scripts/make-assets.sh
 
-      - name: Publish to release v${{ needs.prepare.outputs.version }}
+      - name: Publish to release ${{ needs.prepare.outputs.release_tag }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash builder/scripts/publish.sh

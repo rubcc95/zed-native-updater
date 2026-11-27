@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
-# Uploads the asset to release v<version>, creating it if needed, and then
-# commits its .json metadata to the `builds` branch. The metadata goes last:
-# its presence signals that the build is ready. Keeping it out of the release
-# leaves only the installers there.
+# Uploads the asset to its release (v<version> or nightly), creating it if
+# needed, and then commits its .json metadata to the `builds` branch. The
+# metadata goes last: its presence signals that the build is ready. Keeping it
+# out of the release leaves only the installers there.
 set -euo pipefail
 
-tag="v${VERSION}"
+tag=$RELEASE_TAG
 branch=builds
-metadata_name=$(basename "$METADATA_FILE")
-metadata_file=$(cd "$(dirname "$METADATA_FILE")" && pwd)/$metadata_name
+asset_name=$(basename "$ASSET_FILE")
+metadata_file=$(cd "$(dirname "$METADATA_FILE")" && pwd)/$(basename "$METADATA_FILE")
 
 if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+    if [[ "$CHANNEL" == nightly ]]; then
+        create_args=(--title "Zed Nightly (native builds)" --prerelease --latest=false
+            --notes "Official Zed Nightly with the zed-native-updater patch. Each zed-<os>-<arch>-<cpu>-nightly.<n> installer is built for that specific target-cpu from nightly build <n>; only the latest builds of each target are kept.")
+    else
+        create_args=(--title "Zed ${tag} (native builds)"
+            --notes "Official Zed ${tag} (https://github.com/zed-industries/zed/releases/tag/${tag}) with the zed-native-updater patch. Each zed-<os>-<arch>-<cpu> installer is built for that specific target-cpu.")
+    fi
     # Another target may be creating it at the same time; if this fails, check
     # that it exists.
-    gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
-        --title "Zed ${tag} (native builds)" \
-        --notes "Official Zed ${tag} (https://github.com/zed-industries/zed/releases/tag/${tag}) with the zed-native-updater patch. Each zed-<os>-<arch>-<cpu> installer is built for that specific target-cpu." \
+    gh release create "$tag" --repo "$GITHUB_REPOSITORY" "${create_args[@]}" \
         || gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null
 fi
 
@@ -37,19 +42,19 @@ for attempt in 1 2 3 4 5 6 7 8; do
     git -C "$work" config user.name "github-actions[bot]"
     git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-    mkdir -p "$work/$tag"
-    cp "$metadata_file" "$work/$tag/$metadata_name"
-    git -C "$work" add "$tag/$metadata_name"
+    mkdir -p "$work/$(dirname "$METADATA_PATH")"
+    cp "$metadata_file" "$work/$METADATA_PATH"
+    git -C "$work" add "$METADATA_PATH"
     if git -C "$work" diff --cached --quiet; then
-        echo "$tag/$metadata_name is already up to date in $branch."
+        echo "$METADATA_PATH is already up to date in $branch."
         rm -rf "$work"
         break
     fi
-    git -C "$work" commit --quiet -m "${metadata_name%.json} ${tag}"
+    git -C "$work" commit --quiet -m "${asset_name} (${CHANNEL} v${VERSION})"
 
     if git -C "$work" push --quiet origin "HEAD:refs/heads/$branch"; then
         rm -rf "$work"
-        echo "Metadata: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${branch}/${tag}/${metadata_name}"
+        echo "Metadata: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${branch}/${METADATA_PATH}"
         break
     fi
     rm -rf "$work"
@@ -60,5 +65,24 @@ for attempt in 1 2 3 4 5 6 7 8; do
     echo "Push to $branch rejected, retrying ($attempt)..."
     sleep $((attempt * 3))
 done
+
+# Nightly assets pile up in a single release: keep the two newest of this
+# target. The previous one stays for clients that still see the old metadata
+# (raw.githubusercontent.com caches it for a few minutes) or are downloading it.
+if [[ "$CHANNEL" == nightly && "$asset_name" =~ ^(.+)-nightly\.[0-9]+\.(.+)$ ]]; then
+    prefix=${BASH_REMATCH[1]}
+    extension=${BASH_REMATCH[2]}
+    gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+        | while read -r name; do
+            if [[ "$name" == "${prefix}-nightly."* && "$name" =~ ^.+-nightly\.([0-9]+)\.(.+)$ \
+                  && "${name%-nightly.*}" == "$prefix" && "${BASH_REMATCH[2]}" == "$extension" ]]; then
+                echo "${BASH_REMATCH[1]} $name"
+            fi
+        done \
+        | sort -rn | tail -n +3 | while read -r _ old; do
+            echo "Deleting old nightly asset $old"
+            gh release delete-asset "$tag" "$old" --repo "$GITHUB_REPOSITORY" --yes || true
+        done
+fi
 
 echo "Published: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"

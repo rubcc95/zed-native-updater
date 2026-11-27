@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # Validates the workflow inputs (they may come from anyone, through the
-# request service in worker/),
-# picks the runner and target triple, and resolves the current stable Zed
-# version, which is always the one that gets built.
+# request service in worker/), picks the runner and target triple, and
+# resolves the current Zed version of the channel, which is always the one
+# that gets built. Also works out where the build is published:
+#
+#   channel  zed ref         release   metadata (builds branch)     asset
+#   stable   tag vX.Y.Z      vX.Y.Z    vX.Y.Z/zed-<target>.json     zed-<target>.<ext>
+#   nightly  commit <sha>    nightly   nightly/zed-<target>.json    zed-<target>-nightly.<n>.<ext>
+#
+# Nightly metadata is overwritten by each build; the asset carries the build
+# number so a new build never replaces a file someone may be downloading.
 set -euo pipefail
 
 fail() {
@@ -24,8 +31,28 @@ case "$TARGET_OS-$TARGET_ARCH" in
     *) fail "unsupported os/arch combination: $TARGET_OS-$TARGET_ARCH" ;;
 esac
 
-version=$(curl -fsSL "https://cloud.zed.dev/releases/stable/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}" | jq -r .version)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected response from the Zed API: '$version'"
+version=$(curl -fsSL "https://cloud.zed.dev/releases/${CHANNEL}/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}" | jq -r .version)
+base="zed-${TARGET_OS}-${TARGET_ARCH}-${TARGET_CPU}"
+
+case "$CHANNEL" in
+    stable)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected response from the Zed API: '$version'"
+        zed_ref="v${version}"
+        release_tag="v${version}"
+        metadata_path="v${version}/${base}.json"
+        asset_stem="$base"
+        ;;
+    nightly)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+nightly\.([0-9]+)\.([0-9a-f]{40})$ ]] \
+            || fail "unexpected response from the Zed API: '$version'"
+        number=${BASH_REMATCH[1]}
+        zed_ref=${BASH_REMATCH[2]}
+        release_tag=nightly
+        metadata_path="nightly/${base}.json"
+        asset_stem="${base}-nightly.${number}"
+        ;;
+    *) fail "unsupported channel: '$CHANNEL'" ;;
+esac
 
 # Ask LLVM directly instead of matching `--print target-cpus`, which omits
 # aliases that are still accepted (e.g. apple-m1). The target's std is not needed.
@@ -37,6 +64,14 @@ fi
     echo "version=$version"
     echo "runner=$runner"
     echo "triple=$triple"
+    echo "zed_ref=$zed_ref"
+    echo "release_tag=$release_tag"
+    echo "metadata_path=$metadata_path"
+    echo "asset_stem=$asset_stem"
 } >> "$GITHUB_OUTPUT"
-echo "VERSION=$version" >> "$GITHUB_ENV"
-echo "Build: Zed v$version for $triple, target-cpu=$TARGET_CPU on $runner"
+{
+    echo "VERSION=$version"
+    echo "RELEASE_TAG=$release_tag"
+    echo "METADATA_PATH=$metadata_path"
+} >> "$GITHUB_ENV"
+echo "Build: Zed $CHANNEL v$version ($zed_ref) for $triple, target-cpu=$TARGET_CPU on $runner"

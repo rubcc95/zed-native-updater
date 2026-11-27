@@ -1,17 +1,5 @@
-diff --git a/crates/auto_update/Cargo.toml b/crates/auto_update/Cargo.toml
-index 47b4f7a..cf92e47 100644
---- a/crates/auto_update/Cargo.toml
-+++ b/crates/auto_update/Cargo.toml
-@@ -26,6 +26,7 @@ semver.workspace = true
- serde.workspace = true
- serde_json.workspace = true
- settings.workspace = true
-+sha2.workspace = true
- smol.workspace = true
- tempfile.workspace = true
- util.workspace = true
 diff --git a/crates/auto_update/src/auto_update.rs b/crates/auto_update/src/auto_update.rs
-index 38324d5..f5e5119 100644
+index 38324d5..ada8f21 100644
 --- a/crates/auto_update/src/auto_update.rs
 +++ b/crates/auto_update/src/auto_update.rs
 @@ -1,3 +1,5 @@
@@ -20,131 +8,41 @@ index 38324d5..f5e5119 100644
  use anyhow::{Context as _, Result};
  use client::Client;
  use db::kvp::KeyValueStore;
-@@ -123,6 +125,11 @@ pub struct AssetQuery<'a> {
- pub enum AutoUpdateStatus {
-     Idle,
-     Checking,
-+    /// The update is being compiled for this CPU by the native build workflow.
-+    Building {
-+        version: Version,
-+        run_url: String,
-+    },
-     Downloading {
-         version: Version,
-         /// Download progress as a fraction in the range `0.0..=1.0`, or `None`
-@@ -147,6 +154,10 @@ impl PartialEq for AutoUpdateStatus {
-         match (self, other) {
-             (AutoUpdateStatus::Idle, AutoUpdateStatus::Idle) => true,
-             (AutoUpdateStatus::Checking, AutoUpdateStatus::Checking) => true,
-+            (
-+                AutoUpdateStatus::Building { version: v1, .. },
-+                AutoUpdateStatus::Building { version: v2, .. },
-+            ) => v1 == v2,
-             (
-                 AutoUpdateStatus::Downloading { version: v1, .. },
-                 AutoUpdateStatus::Downloading { version: v2, .. },
-@@ -476,7 +487,9 @@ impl AutoUpdater {
-         // operation (mounting a dmg, rsync, etc.) that must not be interrupted.
-         if !matches!(
-             self.status,
--            AutoUpdateStatus::Checking | AutoUpdateStatus::Downloading { .. }
-+            AutoUpdateStatus::Checking
-+                | AutoUpdateStatus::Building { .. }
-+                | AutoUpdateStatus::Downloading { .. }
-         ) {
-             return;
-         }
-@@ -539,7 +552,10 @@ impl AutoUpdater {
-                 this.pending_poll = None;
-                 if let Err(error) = result {
-                     let is_missing_dependency =
--                        error.downcast_ref::<MissingDependencyError>().is_some();
-+                        error.downcast_ref::<MissingDependencyError>().is_some()
-+                            || error
-+                                .downcast_ref::<native_release::NativeBuildError>()
-+                                .is_some();
-                     this.status = match check_type {
-                         UpdateCheckType::Automatic if is_missing_dependency => {
-                             log::warn!("auto-update: {}", error);
-@@ -763,11 +779,19 @@ impl AutoUpdater {
+@@ -758,6 +760,7 @@ impl AutoUpdater {
+ 
+         let fetched_release_data =
+             Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
++        let fetched_release_data = native_release::resolve(&this, fetched_release_data, cx).await?;
+         let fetched_version = fetched_release_data.clone().version;
+         let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
          let newer_version = Self::check_if_fetched_version_is_newer(
-             release_channel,
-             app_commit_sha,
--            installed_version,
-+            installed_version.clone(),
-             fetched_version,
-             previous_status.clone(),
-         )?;
- 
-+        let native_build_config = native_release::NativeBuildConfig::load().await?;
-+        let newer_version = match (&native_build_config, newer_version) {
-+            (Some(config), None) if config.cpu_changed() && !previous_status.is_updated() => {
-+                Some(installed_version)
-+            }
-+            (_, newer_version) => newer_version,
-+        };
-+
-         let Some(newer_version) = newer_version else {
-             this.update(cx, |this, cx| {
-                 this.status = match previous_status {
-@@ -784,6 +808,17 @@ impl AutoUpdater {
-             return Ok(());
-         };
- 
-+        let (release_asset, expected_sha256) = match &native_build_config {
-+            Some(config) => {
-+                let check_type = this.read_with(cx, |this, _| this.update_check_type);
-+                let (release_asset, sha256) = config
-+                    .wait_for_build(&this, &newer_version, check_type, client.clone(), cx)
-+                    .await?;
-+                (release_asset, Some(sha256))
-+            }
-+            None => (fetched_release_data, None),
-+        };
-+
-         this.update(cx, |this, cx| {
-             this.status = AutoUpdateStatus::Downloading {
-                 version: newer_version.clone(),
-@@ -800,7 +835,7 @@ impl AutoUpdater {
-         let mut progress_cx = cx.clone();
-         download_release(
-             &target_path,
--            fetched_release_data,
-+            release_asset,
-             client,
-             move |progress| {
-                 progress_entity.update(&mut progress_cx, |this, cx| {
-@@ -817,6 +852,9 @@ impl AutoUpdater {
-         )
-         .await
-         .with_context(|| format!("Failed to download update to {}", target_path.display()))?;
-+        if let Some(expected_sha256) = expected_sha256 {
-+            native_release::verify_sha256(&target_path, &expected_sha256).await?;
-+        }
- 
-         this.update(cx, |this, cx| {
-             this.status = AutoUpdateStatus::Installing {
 diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
 new file mode 100644
-index 0000000..abd64cd
+index 0000000..8cb540d
 --- /dev/null
 +++ b/crates/auto_update/src/native_release.rs
-@@ -0,0 +1,917 @@
-+use crate::{AutoUpdateStatus, AutoUpdater, ReleaseAsset, UpdateCheckType};
+@@ -0,0 +1,1089 @@
++//! Native builds: swaps the official release for one compiled for this CPU by
++//! the zed-native-updater workflow, building it on GitHub Actions if needed.
++//!
++//! Upstream code only calls `resolve` once, right after fetching the official
++//! release, so the patch barely touches it: deciding whether it is newer,
++//! downloading, installing and "Restart to Update" are all upstream's.
++
++use crate::{AutoUpdateStatus, AutoUpdater, MissingDependencyError, ReleaseAsset, UpdateCheckType};
 +use anyhow::{Context as _, Result};
 +use gpui::{AsyncApp, Entity};
 +use http_client::{
 +    AsyncBody, HttpClient, HttpClientWithUrl, HttpRequestExt, Method, RedirectPolicy, StatusCode,
 +    http::request::Builder,
 +};
++use release_channel::{AppCommitSha, ReleaseChannel};
 +use semver::Version;
 +use serde::{Deserialize, Serialize};
-+use sha2::{Digest, Sha256};
 +use smol::io::AsyncReadExt;
 +use std::{
 +    env::consts::{ARCH, OS},
-+    path::Path,
-+    sync::Arc,
++    sync::{Arc, Mutex},
 +    time::Duration,
 +};
 +
@@ -160,18 +58,113 @@ index 0000000..abd64cd
 +// caches responses).
 +const MAX_DISPATCH_POLLS: usize = 20;
 +
-+/// Shown to the user even for automatic checks, because a remote build failure
-+/// needs action (fix the patch or re-run the workflow).
-+#[derive(Debug)]
-+pub(crate) struct NativeBuildError(String);
++/// The last release handed to upstream in this session. Once there is one,
++/// upstream has installed it (and waits for a restart) or failed to, so no
++/// more builds are requested until Zed restarts: a build takes hours, and
++/// waiting for it would hide "Restart to Update".
++static HANDED_OFF: Mutex<Option<ReleaseAsset>> = Mutex::new(None);
 +
-+impl std::fmt::Display for NativeBuildError {
-+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        write!(formatter, "{}", self.0)
++/// Errors the user has to act on (fix the patch, re-run the workflow). Upstream
++/// shows this error type even for automatic checks.
++fn user_error(message: String) -> anyhow::Error {
++    MissingDependencyError(message).into()
++}
++
++fn handed_off() -> std::sync::MutexGuard<'static, Option<ReleaseAsset>> {
++    HANDED_OFF
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++/// Called by `AutoUpdater::update` with the release from the official API.
++/// Returns it unchanged for non-native builds or when there is nothing newer,
++/// so upstream reaches the same conclusion; otherwise returns the native build
++/// for this CPU, waiting for it to be built if needed.
++pub(crate) async fn resolve(
++    this: &Entity<AutoUpdater>,
++    official: ReleaseAsset,
++    cx: &mut AsyncApp,
++) -> Result<ReleaseAsset> {
++    let release_channel =
++        cx.update(|cx| ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable));
++    let Some(config) = NativeBuildConfig::load(release_channel).await? else {
++        return Ok(official);
++    };
++
++    let (installed_version, check_type, client) = this.read_with(cx, |this, _| {
++        (
++            this.current_version.clone(),
++            this.update_check_type,
++            this.client.http_client(),
++        )
++    });
++    let installed = Installed {
++        release_channel,
++        commit_sha: cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())),
++        version: installed_version,
++    };
++
++    if installed.older_than(&official.version)?.is_none() {
++        return Ok(official);
++    }
++    let official_version: Version = official
++        .version
++        .parse()
++        .with_context(|| format!("invalid official version {:?}", official.version))?;
++
++    let previous = handed_off().clone();
++    let asset = match previous {
++        Some(previous) => config
++            .published_build(&client, &official_version, &installed)
++            .await?
++            .unwrap_or(previous),
++        None => {
++            config
++                .wait_for_build(this, &official_version, &installed, check_type, &client, cx)
++                .await?
++        }
++    };
++    *handed_off() = Some(asset.clone());
++    Ok(asset)
++}
++
++/// What is running, to tell whether a published build is newer, with the
++/// same rules upstream applies to the official release.
++struct Installed {
++    release_channel: ReleaseChannel,
++    commit_sha: Option<String>,
++    version: Version,
++}
++
++impl Installed {
++    fn older_than(&self, version: &str) -> Result<Option<Version>> {
++        AutoUpdater::check_if_fetched_version_is_newer(
++            self.release_channel,
++            Ok(self.commit_sha.clone()),
++            self.version.clone(),
++            version.to_string(),
++            AutoUpdateStatus::Idle,
++        )
 +    }
 +}
 +
-+impl std::error::Error for NativeBuildError {}
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Channel {
++    /// One release and metadata directory per version (`vX.Y.Z`).
++    Stable,
++    /// A single `nightly` release and metadata directory that always holds
++    /// the latest build of each target.
++    Nightly,
++}
++
++impl Channel {
++    fn name(self) -> &'static str {
++        match self {
++            Channel::Stable => "stable",
++            Channel::Nightly => "nightly",
++        }
++    }
++}
 +
 +#[derive(Default, Deserialize)]
 +struct ConfigFile {
@@ -180,23 +173,25 @@ index 0000000..abd64cd
 +    request_url: Option<String>,
 +}
 +
-+pub(crate) struct NativeBuildConfig {
++struct NativeBuildConfig {
++    channel: Channel,
 +    repository: String,
 +    cpu: String,
-+    running_build_cpu: String,
 +    /// Service that dispatches the build workflow on behalf of clients, so
 +    /// no GitHub credential has to be embedded in the binary.
 +    request_url: Option<String>,
 +}
 +
 +#[derive(Debug, Deserialize)]
-+pub(crate) struct BuildMetadata {
++struct BuildMetadata {
 +    version: String,
++    /// Absent in metadata written before nightly builds existed.
++    #[serde(default)]
++    channel: Option<String>,
 +    os: String,
 +    arch: String,
 +    cpu: String,
 +    asset: String,
-+    asset_sha256: String,
 +}
 +
 +#[derive(Deserialize)]
@@ -219,6 +214,21 @@ index 0000000..abd64cd
 +    published_at: Option<String>,
 +}
 +
++#[derive(Deserialize)]
++struct UpstreamCommit {
++    commit: UpstreamCommitDetails,
++}
++
++#[derive(Deserialize)]
++struct UpstreamCommitDetails {
++    committer: UpstreamCommitter,
++}
++
++#[derive(Deserialize)]
++struct UpstreamCommitter {
++    date: String,
++}
++
 +impl WorkflowRun {
 +    fn is_active(&self) -> bool {
 +        self.status != "completed"
@@ -232,12 +242,14 @@ index 0000000..abd64cd
 +    }
 +}
 +
-+/// The workflow always builds the current stable version, so it is not sent.
++/// The workflow always builds the current version of the channel, so the
++/// version is not sent.
 +#[derive(Serialize)]
 +struct BuildRequest<'a> {
 +    os: &'a str,
 +    arch: &'a str,
 +    cpu: &'a str,
++    channel: &'a str,
 +}
 +
 +fn is_valid_cpu_name(cpu: &str) -> bool {
@@ -272,14 +284,40 @@ index 0000000..abd64cd
 +    })
 +}
 +
++/// `1.32.0+nightly.3548.<sha>` -> `(3548, <sha>)`.
++fn nightly_build(version: &Version) -> Option<(u64, &str)> {
++    let mut parts = version.build.as_str().split('.');
++    let (Some("nightly"), Some(number), Some(sha), None) =
++        (parts.next(), parts.next(), parts.next(), parts.next())
++    else {
++        return None;
++    };
++    let is_sha = sha.len() == 40 && sha.chars().all(|character| character.is_ascii_hexdigit());
++    Some((number.parse().ok()?, sha)).filter(|_| is_sha)
++}
++
++fn asset_extension() -> Result<&'static str> {
++    Ok(match OS {
++        "windows" => "exe",
++        "linux" => "tar.gz",
++        "macos" => "dmg",
++        unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
++    })
++}
++
 +impl NativeBuildConfig {
 +    /// Returns `None` for builds that were not produced by the native build
 +    /// workflow, so official and local builds keep the upstream update flow.
-+    pub(crate) async fn load() -> Result<Option<Self>> {
++    async fn load(release_channel: ReleaseChannel) -> Result<Option<Self>> {
 +        let (Some(embedded_repository), Some(embedded_cpu)) =
 +            (option_env!("ZED_NATIVE_REPO"), option_env!("ZED_NATIVE_CPU"))
 +        else {
 +            return Ok(None);
++        };
++        let channel = match release_channel {
++            ReleaseChannel::Stable => Channel::Stable,
++            ReleaseChannel::Nightly => Channel::Nightly,
++            other => anyhow::bail!("native builds are not available for the {other:?} channel"),
 +        };
 +
 +        let config_path = paths::config_dir().join(CONFIG_FILE_NAME);
@@ -320,51 +358,60 @@ index 0000000..abd64cd
 +        }
 +
 +        Ok(Some(Self {
++            channel,
 +            repository,
 +            cpu,
-+            running_build_cpu: embedded_cpu.to_string(),
 +            request_url,
 +        }))
 +    }
 +
-+    /// The running binary was built for a different CPU than the configured
-+    /// one, so the same version has to be fetched again for the new CPU.
-+    pub(crate) fn cpu_changed(&self) -> bool {
-+        self.cpu != self.running_build_cpu
++    fn target(&self) -> String {
++        format!("{OS}-{ARCH}-{}", self.cpu)
 +    }
 +
 +    fn asset_base_name(&self) -> String {
-+        format!("zed-{OS}-{ARCH}-{}", self.cpu)
++        format!("zed-{}", self.target())
 +    }
 +
-+    fn asset_name(&self) -> Result<String> {
-+        let extension = match OS {
-+            "windows" => "exe",
-+            "linux" => "tar.gz",
-+            "macos" => "dmg",
-+            unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
-+        };
-+        Ok(format!("{}.{extension}", self.asset_base_name()))
++    /// Must match make-assets.sh: nightly assets carry the build number so
++    /// that a new build never replaces a file someone may be downloading.
++    fn expected_asset_name(&self, version: &Version) -> Result<String> {
++        let extension = asset_extension()?;
++        Ok(match self.channel {
++            Channel::Stable => format!("{}.{extension}", self.asset_base_name()),
++            Channel::Nightly => {
++                let (number, _) = nightly_build(version)
++                    .with_context(|| format!("not a nightly version: {version}"))?;
++                format!("{}-nightly.{number}.{extension}", self.asset_base_name())
++            }
++        })
 +    }
 +
 +    /// Must match `run-name` in the workflow.
 +    fn run_title(&self) -> String {
-+        format!("zed {OS}-{ARCH}-{}", self.cpu)
++        match self.channel {
++            Channel::Stable => format!("zed {}", self.target()),
++            Channel::Nightly => format!("zed nightly {}", self.target()),
++        }
 +    }
 +
-+    fn release_download_url(&self, version: &Version, file_name: &str) -> String {
-+        format!(
-+            "https://github.com/{}/releases/download/v{version}/{file_name}",
-+            self.repository
-+        )
++    fn release_tag(&self, version: &Version) -> String {
++        match self.channel {
++            Channel::Stable => format!("v{version}"),
++            Channel::Nightly => "nightly".to_string(),
++        }
 +    }
 +
 +    /// Metadata lives in the `builds` branch so releases only list the
 +    /// installers. raw.githubusercontent.com is not rate limited like the API,
 +    /// but it caches responses (404s included) for a few minutes.
-+    fn metadata_url(&self, version: &Version) -> String {
++    fn metadata_url(&self, official_version: &Version) -> String {
++        let directory = match self.channel {
++            Channel::Stable => format!("v{official_version}"),
++            Channel::Nightly => "nightly".to_string(),
++        };
 +        format!(
-+            "https://raw.githubusercontent.com/{}/{METADATA_BRANCH}/v{version}/{}.json",
++            "https://raw.githubusercontent.com/{}/{METADATA_BRANCH}/{directory}/{}.json",
 +            self.repository,
 +            self.asset_base_name()
 +        )
@@ -387,12 +434,35 @@ index 0000000..abd64cd
 +            .follow_redirects(RedirectPolicy::FollowAll)
 +    }
 +
-+    async fn fetch_build_metadata(
++    async fn get_json<T: serde::de::DeserializeOwned>(
 +        &self,
 +        client: &Arc<HttpClientWithUrl>,
-+        version: &Version,
-+    ) -> Result<Option<BuildMetadata>> {
-+        let url = self.metadata_url(version);
++        url: &str,
++    ) -> Result<T> {
++        let request = self.api_request(Method::GET, url).body(AsyncBody::default())?;
++        let mut response = client.send(request).await?;
++        let mut body = Vec::new();
++        response.body_mut().read_to_end(&mut body).await?;
++        anyhow::ensure!(
++            response.status().is_success(),
++            "request to {url} failed: {} {}",
++            response.status(),
++            String::from_utf8_lossy(&body)
++        );
++        serde_json::from_slice(&body).with_context(|| format!("invalid response from {url}"))
++    }
++
++    /// The published build for this CPU, if it is the one to install: for
++    /// stable, `official_version`; for nightly, any build newer than the
++    /// running one (the workflow builds whatever nightly is current when it
++    /// starts, which may differ from the one seen here).
++    async fn published_build(
++        &self,
++        client: &Arc<HttpClientWithUrl>,
++        official_version: &Version,
++        installed: &Installed,
++    ) -> Result<Option<ReleaseAsset>> {
++        let url = self.metadata_url(official_version);
 +        let mut response = client.get(&url, AsyncBody::default(), true).await?;
 +        if response.status() == StatusCode::NOT_FOUND {
 +            return Ok(None);
@@ -406,21 +476,40 @@ index 0000000..abd64cd
 +        );
 +        let metadata: BuildMetadata = serde_json::from_slice(&body)
 +            .with_context(|| format!("invalid native build metadata at {url}"))?;
++        let version: Version = metadata
++            .version
++            .parse()
++            .with_context(|| format!("invalid version in {url}"))?;
 +
-+        let expected_asset = self.asset_name()?;
-+        let matches_request = metadata.version.parse::<Version>().ok().as_ref() == Some(version)
++        let matches_target = metadata.channel.as_deref().unwrap_or("stable") == self.channel.name()
 +            && metadata.os == OS
 +            && metadata.arch == ARCH
 +            && metadata.cpu == self.cpu
-+            && metadata.asset == expected_asset;
-+        if !matches_request {
++            && self.expected_asset_name(&version).ok().as_deref() == Some(metadata.asset.as_str());
++        if !matches_target {
 +            log::warn!(
-+                "native build metadata at {url} does not match v{version} {OS}-{ARCH}-{}: {metadata:?}",
-+                self.cpu
++                "native build metadata at {url} does not match {} {}: {metadata:?}",
++                self.channel.name(),
++                self.target()
 +            );
 +            return Ok(None);
 +        }
-+        Ok(Some(metadata))
++        let wanted = match self.channel {
++            Channel::Stable => &version == official_version,
++            Channel::Nightly => installed.older_than(&metadata.version)?.is_some(),
++        };
++        if !wanted {
++            return Ok(None);
++        }
++        Ok(Some(ReleaseAsset {
++            url: format!(
++                "https://github.com/{}/releases/download/{}/{}",
++                self.repository,
++                self.release_tag(&version),
++                metadata.asset
++            ),
++            version: metadata.version,
++        }))
 +    }
 +
 +    async fn latest_workflow_run(
@@ -431,18 +520,7 @@ index 0000000..abd64cd
 +            "https://api.github.com/repos/{}/actions/workflows/{WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=100",
 +            self.repository
 +        );
-+        let request = self.api_request(Method::GET, &url).body(AsyncBody::default())?;
-+        let mut response = client.send(request).await?;
-+        let mut body = Vec::new();
-+        response.body_mut().read_to_end(&mut body).await?;
-+        anyhow::ensure!(
-+            response.status().is_success(),
-+            "failed to list native build runs: {} {}",
-+            response.status(),
-+            String::from_utf8_lossy(&body)
-+        );
-+        let runs: WorkflowRunsResponse =
-+            serde_json::from_slice(&body).context("invalid workflow runs response")?;
++        let runs: WorkflowRunsResponse = self.get_json(client, &url).await?;
 +        let title = self.run_title();
 +        // The API lists the most recent runs first.
 +        Ok(runs
@@ -452,48 +530,49 @@ index 0000000..abd64cd
 +    }
 +
 +    /// Run titles don't carry the version, so a failed run only blocks
-+    /// automatic retries if it started after `version` was published upstream.
++    /// automatic retries if it started after `version` was published upstream
++    /// (for nightly, after its commit).
 +    async fn failed_run_built_version(
 +        &self,
 +        client: &Arc<HttpClientWithUrl>,
 +        run: &WorkflowRun,
 +        version: &Version,
 +    ) -> Result<bool> {
-+        let url = format!(
-+            "https://api.github.com/repos/zed-industries/zed/releases/tags/v{version}"
-+        );
-+        let request = self.api_request(Method::GET, &url).body(AsyncBody::default())?;
-+        let mut response = client.send(request).await?;
-+        let mut body = Vec::new();
-+        response.body_mut().read_to_end(&mut body).await?;
-+        anyhow::ensure!(
-+            response.status().is_success(),
-+            "failed to fetch upstream release v{version}: {}",
-+            response.status()
-+        );
-+        let release: UpstreamRelease =
-+            serde_json::from_slice(&body).context("invalid upstream release response")?;
++        let published_at = match self.channel {
++            Channel::Stable => {
++                let url = format!(
++                    "https://api.github.com/repos/zed-industries/zed/releases/tags/v{version}"
++                );
++                let release: UpstreamRelease = self.get_json(client, &url).await?;
++                release.published_at
++            }
++            Channel::Nightly => {
++                let (_, sha) = nightly_build(version)
++                    .with_context(|| format!("not a nightly version: {version}"))?;
++                let url = format!("https://api.github.com/repos/zed-industries/zed/commits/{sha}");
++                let commit: UpstreamCommit = self.get_json(client, &url).await?;
++                Some(commit.commit.committer.date)
++            }
++        };
 +        // Both timestamps use GitHub's fixed `YYYY-MM-DDTHH:MM:SSZ` format,
 +        // so string order is chronological order.
-+        Ok(release
-+            .published_at
-+            .is_some_and(|published_at| run.created_at >= published_at))
++        Ok(published_at.is_some_and(|published_at| run.created_at >= published_at))
 +    }
 +
 +    async fn dispatch_build(&self, client: &Arc<HttpClientWithUrl>, version: &Version) -> Result<()> {
 +        let Some(request_url) = &self.request_url else {
-+            return Err(NativeBuildError(format!(
-+                "v{version} has not been built for {OS}-{ARCH}-{} yet and no request_url is configured, so the build cannot be requested. Run the workflow manually at {}",
-+                self.cpu,
++            return Err(user_error(format!(
++                "v{version} has not been built for {} yet and no request_url is configured, so the build cannot be requested. Run the workflow manually at {}",
++                self.target(),
 +                self.actions_url()
-+            ))
-+            .into());
++            )));
 +        };
 +        let url = format!("{request_url}/request");
 +        let payload = serde_json::to_string(&BuildRequest {
 +            os: OS,
 +            arch: ARCH,
 +            cpu: &self.cpu,
++            channel: self.channel.name(),
 +        })?;
 +        let request = Builder::new()
 +            .method(Method::POST)
@@ -506,30 +585,31 @@ index 0000000..abd64cd
 +        let mut body = Vec::new();
 +        response.body_mut().read_to_end(&mut body).await?;
 +        if !response.status().is_success() {
-+            return Err(NativeBuildError(format!(
++            return Err(user_error(format!(
 +                "failed to request the native build of v{version}: {} {}",
 +                response.status(),
 +                String::from_utf8_lossy(&body)
-+            ))
-+            .into());
++            )));
 +        }
 +        log::info!(
-+            "requested native build of v{version} for {OS}-{ARCH}-{}",
-+            self.cpu
++            "native auto-update: requested a {} build for {}",
++            self.channel.name(),
++            self.target()
 +        );
 +        Ok(())
 +    }
 +
-+    /// Waits until a build of `version` for the configured CPU is published,
-+    /// requesting it from GitHub Actions when nobody has.
-+    pub(crate) async fn wait_for_build(
++    /// Waits until a build for this CPU is published, requesting it from
++    /// GitHub Actions when nobody has.
++    async fn wait_for_build(
 +        &self,
 +        this: &Entity<AutoUpdater>,
 +        version: &Version,
++        installed: &Installed,
 +        check_type: UpdateCheckType,
-+        client: Arc<HttpClientWithUrl>,
++        client: &Arc<HttpClientWithUrl>,
 +        cx: &mut AsyncApp,
-+    ) -> Result<(ReleaseAsset, String)> {
++    ) -> Result<ReleaseAsset> {
 +        // `Some(previous_run_id)` once this loop has dispatched a build, so the
 +        // run we requested can be told apart from older runs of the same title.
 +        let mut dispatched_after_run: Option<Option<u64>> = None;
@@ -541,44 +621,35 @@ index 0000000..abd64cd
 +        let mut waited_run_polls = 0;
 +
 +        loop {
-+            if let Some(metadata) = self.fetch_build_metadata(&client, version).await? {
-+                let url = self.release_download_url(version, &metadata.asset);
-+                return Ok((
-+                    ReleaseAsset {
-+                        version: metadata.version,
-+                        url,
-+                    },
-+                    metadata.asset_sha256,
-+                ));
++            if let Some(asset) = self.published_build(client, version, installed).await? {
++                return Ok(asset);
 +            }
 +
-+            let latest_run = self.latest_workflow_run(&client).await?;
++            let latest_run = self.latest_workflow_run(client).await?;
 +
 +            if let Some(previous_run_id) = dispatched_after_run {
 +                let requested_run = latest_run.filter(|run| Some(run.id) != previous_run_id);
 +                match requested_run {
 +                    Some(run) if run.is_active() => {
-+                        self.set_building(this, version, Some(run.html_url), cx);
++                        self.set_waiting(this, version, &run.html_url, cx);
 +                        cx.background_executor().timer(BUILD_POLL_INTERVAL).await;
 +                    }
 +                    Some(run) if run.conclusion.as_deref() != Some("success") => {
-+                        return Err(NativeBuildError(format!(
-+                            "native build of v{version} for {OS}-{ARCH}-{} finished with {:?}: {}",
-+                            self.cpu,
++                        return Err(user_error(format!(
++                            "native build of v{version} for {} finished with {:?}: {}",
++                            self.target(),
 +                            run.conclusion.unwrap_or_default(),
 +                            run.html_url
-+                        ))
-+                        .into());
++                        )));
 +                    }
 +                    _ => {
 +                        dispatch_polls += 1;
 +                        if dispatch_polls > MAX_DISPATCH_POLLS {
-+                            return Err(NativeBuildError(format!(
-+                                "the native build of v{version} for {OS}-{ARCH}-{} did not publish its metadata, see {}",
-+                                self.cpu,
++                            return Err(user_error(format!(
++                                "the native build of v{version} for {} did not publish its metadata, see {}",
++                                self.target(),
 +                                self.actions_url()
-+                            ))
-+                            .into());
++                            )));
 +                        }
 +                        cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
 +                    }
@@ -589,7 +660,7 @@ index 0000000..abd64cd
 +            if let Some(run) = &latest_run {
 +                if run.is_active() {
 +                    waited_run = Some(run.id);
-+                    self.set_building(this, version, Some(run.html_url.clone()), cx);
++                    self.set_waiting(this, version, &run.html_url, cx);
 +                    cx.background_executor().timer(BUILD_POLL_INTERVAL).await;
 +                    continue;
 +                }
@@ -603,61 +674,43 @@ index 0000000..abd64cd
 +                }
 +                if run.has_failed()
 +                    && !check_type.is_manual()
-+                    && self.failed_run_built_version(&client, run, version).await?
++                    && self.failed_run_built_version(client, run, version).await?
 +                {
-+                    return Err(NativeBuildError(format!(
-+                        "the last native build of v{version} for {OS}-{ARCH}-{} failed: {}. Use \"Check for Updates\" to request it again",
-+                        self.cpu, run.html_url
-+                    ))
-+                    .into());
++                    return Err(user_error(format!(
++                        "the last native build of v{version} for {} failed: {}. Use \"Check for Updates\" to request it again",
++                        self.target(),
++                        run.html_url
++                    )));
 +                }
 +            }
 +
-+            self.dispatch_build(&client, version).await?;
++            self.dispatch_build(client, version).await?;
 +            dispatched_after_run = Some(latest_run.map(|run| run.id));
-+            self.set_building(this, version, None, cx);
++            self.set_waiting(this, version, &self.actions_url(), cx);
 +            cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
 +        }
 +    }
 +
-+    fn set_building(
++    /// Upstream has no "building" state; an indeterminate download is the
++    /// closest one it already shows.
++    fn set_waiting(
 +        &self,
 +        this: &Entity<AutoUpdater>,
 +        version: &Version,
-+        run_url: Option<String>,
++        run_url: &str,
 +        cx: &mut AsyncApp,
 +    ) {
-+        let run_url = run_url.unwrap_or_else(|| self.actions_url());
 +        this.update(cx, |this, cx| {
-+            this.status = AutoUpdateStatus::Building {
++            if !matches!(this.status, AutoUpdateStatus::Downloading { .. }) {
++                log::info!("native auto-update: waiting for the build of v{version}: {run_url}");
++            }
++            this.status = AutoUpdateStatus::Downloading {
 +                version: version.clone(),
-+                run_url,
++                progress: None,
 +            };
 +            cx.notify();
 +        });
 +    }
-+}
-+
-+pub(crate) async fn verify_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
-+    let mut file = smol::fs::File::open(path).await?;
-+    let mut hasher = Sha256::new();
-+    let mut buffer = vec![0u8; 64 * 1024];
-+    loop {
-+        let bytes_read = file.read(&mut buffer).await?;
-+        if bytes_read == 0 {
-+            break;
-+        }
-+        hasher.update(&buffer[..bytes_read]);
-+    }
-+    let actual_sha256 = format!("{:x}", hasher.finalize());
-+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
-+        return Err(NativeBuildError(format!(
-+            "checksum mismatch for {}: expected {expected_sha256}, got {actual_sha256}",
-+            path.display()
-+        ))
-+        .into());
-+    }
-+    Ok(())
 +}
 +
 +/// Returns the LLVM `target-cpu` name for this machine, mirroring what
@@ -1046,51 +1099,15 @@ index 0000000..abd64cd
 +        assert!(!is_valid_repository("owner/"));
 +        assert!(!is_valid_repository("owner/na me"));
 +    }
++
++    #[test]
++    fn test_nightly_build() {
++        let sha = "ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf";
++        let version: Version = format!("1.32.0+nightly.3548.{sha}").parse().unwrap();
++        assert_eq!(nightly_build(&version), Some((3548, sha)));
++        let stable: Version = "1.30.2".parse().unwrap();
++        assert_eq!(nightly_build(&stable), None);
++        let short_sha: Version = "1.32.0+nightly.3548.ed8dc1b".parse().unwrap();
++        assert_eq!(nightly_build(&short_sha), None);
++    }
 +}
-diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
-index ba50023..fd3a160 100644
---- a/crates/title_bar/src/title_bar.rs
-+++ b/crates/title_bar/src/title_bar.rs
-@@ -1178,6 +1178,7 @@ impl TitleBar {
-                 let label = match auto_updater.map(|auto_update| auto_update.read(cx).status()) {
-                     Some(AutoUpdateStatus::Updated { .. }) => "Please restart Zed to Collaborate",
-                     Some(AutoUpdateStatus::Installing { .. })
-+                    | Some(AutoUpdateStatus::Building { .. })
-                     | Some(AutoUpdateStatus::Downloading { .. })
-                     | Some(AutoUpdateStatus::Checking) => "Updating...",
-                     Some(AutoUpdateStatus::Idle)
-diff --git a/crates/title_bar/src/update_version.rs b/crates/title_bar/src/update_version.rs
-index b5164b2..9f36ddb 100644
---- a/crates/title_bar/src/update_version.rs
-+++ b/crates/title_bar/src/update_version.rs
-@@ -75,7 +75,11 @@ impl UpdateVersion {
-     pub fn update_simulation(&mut self, cx: &mut Context<Self>) {
-         let next_state = match self.status {
-             AutoUpdateStatus::Idle => AutoUpdateStatus::Checking,
--            AutoUpdateStatus::Checking => AutoUpdateStatus::Downloading {
-+            AutoUpdateStatus::Checking => AutoUpdateStatus::Building {
-+                version: Version::new(1, 99, 0),
-+                run_url: "https://github.com".to_string(),
-+            },
-+            AutoUpdateStatus::Building { .. } => AutoUpdateStatus::Downloading {
-                 version: Version::new(1, 99, 0),
-                 progress: Some(0.5),
-             },
-@@ -134,6 +138,17 @@ impl Render for UpdateVersion {
-             AutoUpdateStatus::Checking if self.update_check_type.is_manual() => {
-                 UpdateButton::checking().into_any_element()
-             }
-+            AutoUpdateStatus::Building { version, run_url } => {
-+                let run_url = run_url.clone();
-+                UpdateButton::new(IconName::LoadCircle, "Building Zed Update…")
-+                    .icon_animate(true)
-+                    .tooltip(format!(
-+                        "{} (compiling on GitHub Actions, click to follow it)",
-+                        Self::version_tooltip_message(version)
-+                    ))
-+                    .on_click(move |_, _, cx| cx.open_url(&run_url))
-+                    .into_any_element()
-+            }
-             AutoUpdateStatus::Downloading { version, progress } => {
-                 let rendered_version = version.clone();
-                 let tooltip = Tooltip::element(move |_, cx| {

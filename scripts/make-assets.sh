@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Renames the official bundle to zed-<os>-<arch>-<cpu>.<ext> and writes its
-# .json metadata, which the client validates before downloading.
+# Renames the official bundle to <asset stem>.<ext> (see validate-inputs.sh)
+# and writes its .json metadata, which the client checks before downloading.
 set -euo pipefail
 
 [[ -f "$BUNDLE_PATH" ]] || { echo "::error::bundle $BUNDLE_PATH does not exist"; exit 1; }
@@ -11,8 +11,8 @@ case "$TARGET_OS" in
     macos)   extension=dmg ;;
 esac
 
-base="zed-${TARGET_OS}-${TARGET_ARCH}-${TARGET_CPU}"
-asset="${base}.${extension}"
+asset="${ASSET_STEM}.${extension}"
+metadata_name=$(basename "$METADATA_PATH")
 mkdir -p out
 cp "$BUNDLE_PATH" "out/$asset"
 
@@ -24,6 +24,7 @@ fi
 
 jq -n \
     --arg version "$VERSION" \
+    --arg channel "$CHANNEL" \
     --arg os "$TARGET_OS" \
     --arg arch "$TARGET_ARCH" \
     --arg cpu "$TARGET_CPU" \
@@ -32,12 +33,13 @@ jq -n \
     --arg zed_commit "$ZED_COMMIT" \
     --arg patch_sha256 "$PATCH_SHA256" \
     --arg run_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-    '{version: $version, os: $os, arch: $arch, cpu: $cpu, asset: $asset, asset_sha256: $asset_sha256,
-      zed_commit: $zed_commit, patch_sha256: $patch_sha256, run_url: $run_url}' \
-    > "out/${base}.json"
+    '{version: $version, channel: $channel, os: $os, arch: $arch, cpu: $cpu, asset: $asset,
+      asset_sha256: $asset_sha256, zed_commit: $zed_commit, patch_sha256: $patch_sha256,
+      run_url: $run_url}' \
+    > "out/$metadata_name"
 
-cat "out/${base}.json"
+cat "out/$metadata_name"
 {
     echo "ASSET_FILE=out/$asset"
-    echo "METADATA_FILE=out/${base}.json"
+    echo "METADATA_FILE=out/$metadata_name"
 } >> "$GITHUB_ENV"

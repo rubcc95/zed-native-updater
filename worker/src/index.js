@@ -2,7 +2,10 @@
 // workflow. The GitHub token lives only here (as the GITHUB_TOKEN secret), so
 // it is never shipped inside the binaries.
 //
-//   POST /request  {"os": "linux", "arch": "x86_64", "cpu": "znver4"}
+//   POST /request  {"os": "linux", "arch": "x86_64", "cpu": "znver4", "channel": "nightly"}
+//
+// `channel` is optional and defaults to "stable": builds from before nightly
+// support don't send it.
 //
 // The workflow validates the inputs again (including the CPU name against
 // rustc), this is only a first filter so junk never reaches GitHub.
@@ -15,6 +18,7 @@ const TARGETS = new Set([
   "macos-x86_64",
   "macos-aarch64",
 ]);
+const CHANNELS = new Set(["stable", "nightly"]);
 const CPU_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_BODY_BYTES = 1024;
 
@@ -46,13 +50,16 @@ export default {
       return reply(400, "Invalid JSON");
     }
 
-    const { os, arch, cpu } = body ?? {};
+    const { os, arch, cpu, channel = "stable" } = body ?? {};
     if (typeof os !== "string" || typeof arch !== "string" || !TARGETS.has(`${os}-${arch}`)) {
       return reply(400, "Unsupported os/arch");
     }
     // "native" would be the CPU of the GitHub runner, not the user's.
     if (typeof cpu !== "string" || !CPU_PATTERN.test(cpu) || cpu === "native") {
       return reply(400, "Invalid cpu");
+    }
+    if (typeof channel !== "string" || !CHANNELS.has(channel)) {
+      return reply(400, "Unsupported channel");
     }
 
     // Optional Worker variables, only needed by forks.
@@ -71,7 +78,7 @@ export default {
           "User-Agent": "zed-native-updater-worker",
           "X-GitHub-Api-Version": "2022-11-28",
         },
-        body: JSON.stringify({ ref, inputs: { os, arch, cpu } }),
+        body: JSON.stringify({ ref, inputs: { os, arch, cpu, channel } }),
       },
     );
 
@@ -81,7 +88,7 @@ export default {
       console.log("dispatch failed", response.status, await response.text());
       return reply(502, `GitHub rejected the request (${response.status})`);
     }
-    console.log("dispatched", os, arch, cpu);
+    console.log("dispatched", channel, os, arch, cpu);
     return reply(202, "Requested");
   },
 };

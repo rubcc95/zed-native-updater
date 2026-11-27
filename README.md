@@ -1,6 +1,6 @@
 # zed-native-updater
 
-Stable [Zed](https://github.com/zed-industries/zed) builds compiled with
+Stable and Nightly [Zed](https://github.com/zed-industries/zed) builds compiled with
 `-C target-cpu=<your CPU>` that **keep themselves up to date**: Zed detects
 your CPU and each new version, asks GitHub Actions to build it for that CPU
 and installs it.
@@ -23,47 +23,47 @@ and installs it.
    Bootstrap builds target the baseline of each architecture, so they run on
    any machine Zed supports.
 
+   For **Zed Nightly**, take the same build from the
+   [`nightly` release](https://github.com/rubcc95/zed-native-updater/releases/tag/nightly)
+   instead (its name ends in `-nightly.<number>`). It installs as
+   "Zed Nightly", next to your stable Zed.
+
 2. That's it. On its next update check Zed detects your CPU, fetches (or
    requests) the build for it and offers "Restart to Update". From then on
    every new Zed version arrives optimized for your CPU.
 
-If you later swap your CPU, Zed switches to the matching build on its own.
-Moving to an **older** CPU that lacks instructions the installed build uses is
-the exception: Zed would crash on startup before it can update, so reinstall
-the bootstrap build first.
-
 ## How it works
 
+**Official Zed** checks for updates every hour (every 15 minutes on Nightly):
+
 ```
-Zed (native build), every hour
- ├─ Detect the CPU (or read native_update.json)
- ├─ Official Zed API → newer stable version?
- │   or the installed build is for a different CPU?        no → nothing to do
- ├─ Does the `builds` branch have vX.Y.Z/zed-<os>-<arch>-<cpu>.json
- │   for that version and CPU?                              yes → download from release vX.Y.Z,
- │                                                                verify SHA-256, install
- ├─ Is a run for that CPU in progress?                      yes → wait ("Building Zed Update…")
- ├─ Did the last run for that CPU fail on this version?     yes → error (retry with "Check for Updates")
- └─ Ask the request service (worker/) to dispatch the `build` workflow and wait
+Is there a newer version?            no  → nothing to do
+                                     yes → download the official build and
+                                           offer "Restart to Update"
 ```
 
-- The workflow only takes `os`, `arch` and `cpu`; it resolves the version
-  itself from the official Zed API (always the current stable one).
-- It clones the official `vX.Y.Z` tag, applies `patches/`, adds `target-cpu`
-  and packages with Zed's own bundle scripts (Inno installer on Windows,
-  `.tar.gz` on Linux, `.dmg` on macOS), so installing works as usual.
-- The installer goes to release `vX.Y.Z` and its metadata (version, CPU,
-  SHA-256) to `vX.Y.Z/` in the `builds` branch, so releases only list
-  installers. The metadata is committed last: it marks the build as ready.
-- Every build embeds this repository, its CPU and the URL of the request
-  service, so the installed version does the same on the next update. No
-  GitHub credential is embedded: reads use the public API without
-  authentication.
-- Duplicate builds are avoided: the client does nothing while a run is in
-  progress, and the workflow uses `concurrency` per target and finishes in
-  seconds if the build is already published.
-- Only CPUs known to `rustc` are accepted.
-- The SSH `remote_server` is still downloaded from the official servers.
+**This Zed** does the same check, but before downloading it looks for that
+version built for your CPU:
+
+```
+Is there a newer version?            no  → nothing to do
+                                     yes ↓
+Is it already built for your CPU?    yes → download it and offer "Restart to Update"
+                                     no  ↓
+Ask GitHub to build it and wait      done → download it and offer "Restart to Update"                                     
+```
+
+Everything else is the official Zed: settings, extensions, the installer and
+how updates are installed.
+
+- Each build is shared: the first person with your CPU to need a version
+  triggers the build, and everyone else with that CPU just downloads it.
+- If a build fails, Zed shows the error instead of retrying on its own.
+  "Check for Updates" tries again.
+- On Nightly, upstream publishes a new version every 12 hours and a build
+  takes several, so you will usually be a little behind the official Nightly.
+  Once an update is ready, Zed doesn't request another one until you restart.
+- Connecting to remote machines over SSH still uses Zed's official servers.
 
 ## CPU detection
 
@@ -110,13 +110,15 @@ GitHub it would mean the runner's CPU.
    repository **variable** `NATIVE_REQUEST_URL`
    (Settings → Secrets and variables → Actions → Variables). Without it,
    builds use `https://zed-native-updater.rubcc95.workers.dev`.
-5. Run the bootstrap builds by hand: Actions → **build** → *Run workflow* with
-   each `os`, `arch` and baseline `cpu` from the table above.
+5. Run the bootstrap builds by hand: Actions → **Build** → *Run workflow* with
+   each `os`, `arch` and baseline `cpu` from the table above. Run them with
+   `channel` `nightly` as well if you want Nightly.
 
 ## The request service
 
 Installed builds ask for new builds with an unauthenticated
-`POST <request_url>/request` with `{"os", "arch", "cpu"}`. The worker checks
+`POST <request_url>/request` with `{"os", "arch", "cpu", "channel"}`
+(`channel` is `stable` or `nightly`, and `stable` when missing). The worker checks
 the target and dispatches the workflow with the token, which only exists as a
 Worker secret and never leaves it. So anyone can request builds, as before,
 but nobody can use the token to cancel runs or disable the workflow.
@@ -140,7 +142,9 @@ bash scripts/regenerate-patch.sh          # regenerates patches/0001-native-auto
 git commit -am "Update the patch for v1.31.0" && git push
 ```
 
-Then "Check for Updates" in Zed requests the build again.
+Then "Check for Updates" in Zed requests the build again. The same patch is
+used for Stable and Nightly; to update it for Nightly, start with
+`bash scripts/regenerate-patch.sh nightly`.
 
 ## Known limitations
 
