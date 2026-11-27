@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Validates the workflow inputs (they may come from anyone, through the
-# request service in worker/), picks the runner and target triple, and
+# request service in worker.js), picks the runner and target triple, and
 # resolves the current Zed version of the channel, which is always the one
 # that gets built. Also works out where the build is published:
 #

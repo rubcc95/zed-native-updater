@@ -84,7 +84,7 @@ jobs:
       ASSET_STEM: ${{ needs.prepare.outputs.asset_stem }}
       ZED_NATIVE_REPO: ${{ github.repository }}
       ZED_NATIVE_CPU: ${{ inputs.cpu }}
-      # Build request service (worker/), embedded so installed builds can ask
+      # Build request service (worker.js), embedded so installed builds can ask
       # for new builds without holding any GitHub credential. There is no
       # default: without the NATIVE_REQUEST_URL variable, builds never request
       # new builds.

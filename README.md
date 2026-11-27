@@ -104,7 +104,7 @@ GitHub it would mean the runner's CPU.
    repository, so every push redeploys it, with this **Deploy command**:
 
    ```sh
-   npx wrangler deploy worker/src/index.js --name zed-native-updater --compatibility-date 2026-11-01 --keep-vars
+   npx wrangler deploy worker.js --name zed-native-updater --compatibility-date 2026-11-01 --keep-vars
    ```
 
    In its Settings → Variables and Secrets add:
