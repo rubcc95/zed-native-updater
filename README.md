@@ -136,14 +136,14 @@ worker when a build is missing, and status checks go straight to GitHub.
 
 ## When upstream breaks the patch
 
-The job fails at the "Apply patches" step and GitHub notifies you by email.
+The job fails at the "Apply patch" step and GitHub notifies you by email.
 Installed builds stay on their current version and show the error. To update
 the patch:
 
 ```bash
 bash scripts/regenerate-patch.sh 1.31.0   # moves .work/zed to v1.31.0 and applies the patch
 # resolve conflicts in .work/zed, if any
-bash scripts/regenerate-patch.sh          # regenerates patches/0001-native-auto-update.patch
+bash scripts/regenerate-patch.sh          # regenerates native-auto-update.patch
 git commit -am "Update the patch for v1.31.0" && git push
 ```
 

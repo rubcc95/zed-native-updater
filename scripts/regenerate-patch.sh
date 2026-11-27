@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates patches/0001-native-auto-update.patch from .work/zed.
+# Regenerates native-auto-update.patch from .work/zed.
 #
 # Usage (from the repo root):
 #   bash scripts/regenerate-patch.sh            # patch from the current changes in .work/zed
@@ -10,7 +10,7 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 work="$repo_root/.work/zed"
-patch_file="$repo_root/patches/0001-native-auto-update.patch"
+patch_file="$repo_root/native-auto-update.patch"
 # Only the paths touched by the patch are included, nothing else from the checkout.
 paths=(crates/auto_update)
 

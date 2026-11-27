@@ -128,8 +128,8 @@ jobs:
           fi
           echo "Channel: $(cat zed/crates/zed/RELEASE_CHANNEL), commit $(git -C zed rev-parse HEAD)"
 
-      - name: Apply patches
-        run: bash builder/scripts/apply-patches.sh zed builder/patches
+      - name: Apply patch
+        run: bash builder/scripts/apply-patch.sh zed builder/native-auto-update.patch
 
       - name: Rust toolchain
         working-directory: zed
