@@ -85,9 +85,10 @@ jobs:
       ZED_NATIVE_REPO: ${{ github.repository }}
       ZED_NATIVE_CPU: ${{ inputs.cpu }}
       # Build request service (worker/), embedded so installed builds can ask
-      # for new builds without holding any GitHub credential. Forks with their
-      # own worker can override it with the NATIVE_REQUEST_URL variable.
-      ZED_NATIVE_REQUEST_URL: ${{ vars.NATIVE_REQUEST_URL || 'https://zed-native-updater.rubcc95.workers.dev' }}
+      # for new builds without holding any GitHub credential. There is no
+      # default: without the NATIVE_REQUEST_URL variable, builds never request
+      # new builds.
+      ZED_NATIVE_REQUEST_URL: ${{ vars.NATIVE_REQUEST_URL }}
     defaults:
       run:
         shell: bash

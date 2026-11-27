@@ -101,15 +101,20 @@ GitHub it would mean the runner's CPU.
    - *Repository access*: only this repository.
    - *Permissions*: **Actions: Read and write**. Nothing else.
 3. Create a Cloudflare Worker (the free plan is enough) connected to this
-   repository, with `worker/` as its root directory, so every push redeploys
-   it. In its Settings → Variables and Secrets add:
+   repository, so every push redeploys it, with this **Deploy command**:
+
+   ```sh
+   npx wrangler deploy worker/src/index.js --name zed-native-updater --compatibility-date 2026-11-01 --keep-vars
+   ```
+
+   In its Settings → Variables and Secrets add:
    - the **secret** `GITHUB_TOKEN` with the token above;
-   - if this is a fork, the variable `GITHUB_REPOSITORY` (`owner/name`).
-4. If this is a fork, store your worker's URL
+   - the variable `GITHUB_REPOSITORY` with your repository (`owner/name`).
+4. Store your worker's URL
    (e.g. `https://zed-native-updater.<subdomain>.workers.dev`) as the
    repository **variable** `NATIVE_REQUEST_URL`
    (Settings → Secrets and variables → Actions → Variables). Without it,
-   builds use `https://zed-native-updater.rubcc95.workers.dev`.
+   builds have no request service and never ask for new builds.
 5. Run the bootstrap builds by hand: Actions → **Build** → *Run workflow* with
    each `os`, `arch` and baseline `cpu` from the table above. Run them with
    `channel` `nightly` as well if you want Nightly.
