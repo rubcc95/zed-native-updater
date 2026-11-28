@@ -1,12 +1,12 @@
 {
-  "version": "1.32.0+nightly.3548.ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf",
+  "version": "1.32.0+nightly.3550.0f009536a0262b3c0e1e10d25ad87162bab43a7f",
   "channel": "nightly",
   "os": "macos",
   "arch": "x86_64",
   "cpu": "x86-64",
-  "asset": "zed-macos-x86_64-x86-64-nightly.3548.dmg",
-  "asset_sha256": "4fe0dfa8dd3e24e69c277f7b1f10b6348ab2b0f3510b377b0675b201f08933a8",
-  "zed_commit": "ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf",
-  "patch_sha256": "0ef08ec718ae8e3e190a0183d49cf966d0c067b04a231aa0b8afc7d8d563d28f",
-  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46053241320"
+  "asset": "zed-macos-x86_64-x86-64-nightly.3550.dmg",
+  "asset_sha256": "77c85030c043be2322cc06c15d24c49d70486d70cc5412ba082cf221c669aed6",
+  "zed_commit": "0f009536a0262b3c0e1e10d25ad87162bab43a7f",
+  "patch_sha256": "352fc30092f48f147792aef4ae8adf09a5bd612ac6888787f921838088e78919",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46144383461"
 }
