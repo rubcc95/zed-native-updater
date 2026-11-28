@@ -5,8 +5,8 @@
   "arch": "aarch64",
   "cpu": "generic",
   "asset": "zed-windows-aarch64-generic.exe",
-  "asset_sha256": "a950fc4c04a8e2823b58f76b4a554716bfcc38126e838c729720347cd0f7b91b",
+  "asset_sha256": "97c1a1deaf6deaf93a3ceae9958415b48b2972e9a56528aecedf7d7f8906af33",
   "zed_commit": "610ea4b8de1c6e887f03563f067278002f41256e",
-  "patch_sha256": "0ef08ec718ae8e3e190a0183d49cf966d0c067b04a231aa0b8afc7d8d563d28f",
-  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46053200077"
+  "patch_sha256": "352fc30092f48f147792aef4ae8adf09a5bd612ac6888787f921838088e78919",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46144353635"
 }
