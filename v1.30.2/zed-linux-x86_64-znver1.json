@@ -5,8 +5,8 @@
   "arch": "x86_64",
   "cpu": "znver1",
   "asset": "zed-linux-x86_64-znver1.tar.gz",
-  "asset_sha256": "98cf4922b6ec56751d4ce5c292a3c0e521235ad7606fed7f735f11dd5539c802",
+  "asset_sha256": "91705fc8442024afb275f61c883a64ee59530fc8b1c23a4b8a99f528ea4e81bb",
   "zed_commit": "610ea4b8de1c6e887f03563f067278002f41256e",
-  "patch_sha256": "0ef08ec718ae8e3e190a0183d49cf966d0c067b04a231aa0b8afc7d8d563d28f",
-  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46053245120"
+  "patch_sha256": "352fc30092f48f147792aef4ae8adf09a5bd612ac6888787f921838088e78919",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46145659002"
 }
