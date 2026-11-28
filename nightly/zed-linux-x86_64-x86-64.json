@@ -1,12 +1,12 @@
 {
-  "version": "1.32.0+nightly.3548.ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf",
+  "version": "1.32.0+nightly.3549.11e4141daab052916566e2f617f128b15b5b7d1c",
   "channel": "nightly",
   "os": "linux",
   "arch": "x86_64",
   "cpu": "x86-64",
-  "asset": "zed-linux-x86_64-x86-64-nightly.3548.tar.gz",
-  "asset_sha256": "ed8e366c11fb2c857b47717c95d4edbd3814fb27fc88f522c919cf4e7888669c",
-  "zed_commit": "ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf",
-  "patch_sha256": "0ef08ec718ae8e3e190a0183d49cf966d0c067b04a231aa0b8afc7d8d563d28f",
-  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46053227957"
+  "asset": "zed-linux-x86_64-x86-64-nightly.3549.tar.gz",
+  "asset_sha256": "eba6db662191ad6c7aaed37cae99448942717e128aff16e240d4749dde4332cd",
+  "zed_commit": "11e4141daab052916566e2f617f128b15b5b7d1c",
+  "patch_sha256": "352fc30092f48f147792aef4ae8adf09a5bd612ac6888787f921838088e78919",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46145653542"
 }
