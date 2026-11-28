@@ -28,9 +28,10 @@ and installs it.
    instead (its name ends in `-nightly.<number>`). It installs as
    "Zed Nightly", next to your stable Zed.
 
-2. That's it. On its next update check Zed detects your CPU, fetches (or
-   requests) the build for it and offers "Restart to Update". From then on
-   every new Zed version arrives optimized for your CPU.
+2. That's it. As soon as Zed starts it detects your CPU and, if it is more
+   specific than the bootstrap's, fetches (or requests) the same version built
+   for it and offers "Restart to Update", without waiting for a new Zed
+   version. From then on every new Zed version arrives optimized for your CPU.
 
 ## How it works
 
@@ -115,6 +116,13 @@ retried quietly on the next check, like any other network error.
 
 When the CPU can't be identified, the CPU the installed build was made for is
 kept.
+
+Whenever the detected CPU differs from the one the running build was made for
+(right after installing a bootstrap build, after moving to another machine or
+after forcing one below), Zed installs the same version built for it straight
+away, as if it were an update. If that build fails, **Install Official** is
+still offered, but there is little point to it: it brings the same version
+without native updates.
 
 To force a CPU, create `native_update.json` in Zed's config directory
 (`%APPDATA%\Zed` on Windows, `~/.config/zed` on Linux and macOS):

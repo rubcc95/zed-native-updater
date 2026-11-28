@@ -1,5 +1,5 @@
 diff --git a/crates/auto_update/src/auto_update.rs b/crates/auto_update/src/auto_update.rs
-index 38324d5..bb06c5b 100644
+index 38324d5..df9d1d6 100644
 --- a/crates/auto_update/src/auto_update.rs
 +++ b/crates/auto_update/src/auto_update.rs
 @@ -1,3 +1,7 @@
@@ -10,7 +10,7 @@ index 38324d5..bb06c5b 100644
  use anyhow::{Context as _, Result};
  use client::Client;
  use db::kvp::KeyValueStore;
-@@ -138,6 +142,17 @@ pub enum AutoUpdateStatus {
+@@ -138,6 +142,20 @@ pub enum AutoUpdateStatus {
      Errored {
          error: Arc<anyhow::Error>,
      },
@@ -18,6 +18,9 @@ index 38324d5..bb06c5b 100644
 +    Building {
 +        version: Version,
 +        run_url: String,
++        cpu: String,
++        /// The CPU the running build was made for.
++        installed_cpu: String,
 +    },
 +    /// The build of `version` for this CPU failed: nothing is installed until
 +    /// the user picks what to do.
@@ -28,7 +31,7 @@ index 38324d5..bb06c5b 100644
  }
  
  impl PartialEq for AutoUpdateStatus {
-@@ -162,6 +177,20 @@ impl PartialEq for AutoUpdateStatus {
+@@ -162,6 +180,20 @@ impl PartialEq for AutoUpdateStatus {
              (AutoUpdateStatus::Errored { error: e1 }, AutoUpdateStatus::Errored { error: e2 }) => {
                  e1.to_string() == e2.to_string()
              }
@@ -49,7 +52,7 @@ index 38324d5..bb06c5b 100644
              _ => false,
          }
      }
-@@ -477,6 +506,7 @@ impl AutoUpdater {
+@@ -477,6 +509,7 @@ impl AutoUpdater {
          if !matches!(
              self.status,
              AutoUpdateStatus::Checking | AutoUpdateStatus::Downloading { .. }
@@ -57,24 +60,32 @@ index 38324d5..bb06c5b 100644
          ) {
              return;
          }
-@@ -758,6 +788,11 @@ impl AutoUpdater {
+@@ -758,6 +791,11 @@ impl AutoUpdater {
  
          let fetched_release_data =
              Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
-+        let Some(fetched_release_data) =
-+            native_release::resolve(&this, fetched_release_data, cx).await?
++        let Some(resolution) = native_release::resolve(&this, fetched_release_data, cx).await?
 +        else {
 +            return Ok(());
 +        };
++        let fetched_release_data = resolution.asset;
          let fetched_version = fetched_release_data.clone().version;
          let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
          let newer_version = Self::check_if_fetched_version_is_newer(
+@@ -767,6 +805,7 @@ impl AutoUpdater {
+             fetched_version,
+             previous_status.clone(),
+         )?;
++        let newer_version = newer_version.or(resolution.forced_version);
+ 
+         let Some(newer_version) = newer_version else {
+             this.update(cx, |this, cx| {
 diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
 new file mode 100644
-index 0000000..9baf6be
+index 0000000..9c914e9
 --- /dev/null
 +++ b/crates/auto_update/src/native_release.rs
-@@ -0,0 +1,1510 @@
+@@ -0,0 +1,1628 @@
 +//! Native builds: swaps the official release for one compiled for this CPU by
 +//! the zed-native-updater workflow, building it on GitHub Actions if needed.
 +//!
@@ -85,6 +96,10 @@ index 0000000..9baf6be
 +//! official builds don't contain this module. A failure is set aside, and the
 +//! build requested again, once the zed-native-updater repository changes the
 +//! files the build uses (see `BUILD_PATHS`).
++//!
++//! A running build made for another CPU than this one (a bootstrap build, a
++//! new machine or a `cpu` set in the config file) is replaced right away with
++//! the same version built for this CPU, without waiting for a newer version.
 +//!
 +//! Deciding whether a release is newer, downloading, installing and
 +//! "Restart to Update" are all upstream's.
@@ -166,6 +181,27 @@ index 0000000..9baf6be
 +    pub failed_step: Option<String>,
 +    /// Whether running the build again may work.
 +    pub retryable: bool,
++    /// Whether it was a build of the running version for another CPU, so the
++    /// official release would bring the same version, without native updates.
++    pub same_version: bool,
++}
++
++/// What `resolve` hands back to `AutoUpdater::update`.
++pub(crate) struct Resolution {
++    pub asset: ReleaseAsset,
++    /// Set when `asset` is the running version built for another CPU (or the
++    /// official release of it, if the user chose it), which upstream would
++    /// otherwise not install because it isn't newer.
++    pub forced_version: Option<Version>,
++}
++
++impl Resolution {
++    fn unchanged(asset: ReleaseAsset) -> Self {
++        Self {
++            asset,
++            forced_version: None,
++        }
++    }
 +}
 +
 +impl AutoUpdater {
@@ -211,21 +247,25 @@ index 0000000..9baf6be
 +}
 +
 +/// Called by `AutoUpdater::update` with the release from the official API.
-+/// Returns it unchanged for non-native builds, when there is nothing newer
-+/// (so upstream reaches the same conclusion) or when the user chose the
-+/// official release; otherwise returns the native build for this CPU, waiting
-+/// for it to be built if needed. Returns `None` when the build failed, after
-+/// setting `AutoUpdateStatus::BuildFailed`, so nothing is installed until the
-+/// user picks what to do.
++/// Returns it unchanged for non-native builds, when there is nothing to
++/// install (so upstream reaches the same conclusion) or when the user chose
++/// the official release; otherwise returns the native build for this CPU,
++/// waiting for it to be built if needed. Returns `None` when the build failed,
++/// after setting `AutoUpdateStatus::BuildFailed`, so nothing is installed
++/// until the user picks what to do.
++///
++/// A running build made for another CPU (a bootstrap build, a new machine or
++/// a `cpu` set in the config file) counts as something to install, even
++/// without a newer version.
 +pub(crate) async fn resolve(
 +    this: &Entity<AutoUpdater>,
 +    official: ReleaseAsset,
 +    cx: &mut AsyncApp,
-+) -> Result<Option<ReleaseAsset>> {
++) -> Result<Option<Resolution>> {
 +    let release_channel =
 +        cx.update(|cx| ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable));
 +    let Some(config) = NativeBuildConfig::load(release_channel).await? else {
-+        return Ok(Some(official));
++        return Ok(Some(Resolution::unchanged(official)));
 +    };
 +
 +    let (installed_version, client) = this.read_with(cx, |this, _| {
@@ -237,19 +277,34 @@ index 0000000..9baf6be
 +        version: installed_version,
 +    };
 +
-+    if installed.older_than(&official.version)?.is_none() {
-+        return Ok(Some(official));
-+    }
 +    let official_version: Version = official
 +        .version
 +        .parse()
 +        .with_context(|| format!("invalid official version {:?}", official.version))?;
++    let newer = installed.older_than(&official.version)?.is_some();
++    // Only until something is handed off: until Zed restarts, the running
++    // build is still the one for the other CPU, and upstream would download
++    // the same build again on every check.
++    let rebuild = !newer
++        && config.installed_cpu != config.cpu
++        && installed.is_version(&official_version)
++        && handed_off().is_none();
++    if !newer && !rebuild {
++        return Ok(Some(Resolution::unchanged(official)));
++    }
++    if rebuild {
++        log::info!(
++            "native auto-update: this build is for {} but the cpu is {}, installing v{official_version} for it",
++            config.installed_cpu,
++            config.cpu
++        );
++    }
 +
 +    let previous = handed_off().clone();
 +    let official_chosen = choice().as_ref() == Some(&Choice::Official);
 +    let asset = match previous {
 +        Some(previous) => config
-+            .published_build(&client, &official_version, &installed)
++            .published_build(&client, &official_version, &installed, false)
 +            .await?
 +            .unwrap_or(previous),
 +        None if official_chosen => {
@@ -259,7 +314,7 @@ index 0000000..9baf6be
 +            official
 +        }
 +        None => match config
-+            .wait_for_build(this, &official_version, &installed, &client, cx)
++            .wait_for_build(this, &official_version, &installed, rebuild, &client, cx)
 +            .await?
 +        {
 +            Some(asset) => asset,
@@ -267,7 +322,20 @@ index 0000000..9baf6be
 +        },
 +    };
 +    *handed_off() = Some(asset.clone());
-+    Ok(Some(asset))
++    let forced_version = if rebuild {
++        Some(
++            asset
++                .version
++                .parse()
++                .with_context(|| format!("invalid version {:?}", asset.version))?,
++        )
++    } else {
++        None
++    };
++    Ok(Some(Resolution {
++        asset,
++        forced_version,
++    }))
 +}
 +
 +/// What is running, to tell whether a published build is newer, with the
@@ -279,6 +347,20 @@ index 0000000..9baf6be
 +}
 +
 +impl Installed {
++    /// Whether `version` is the running version.
++    fn is_version(&self, version: &Version) -> bool {
++        match self.release_channel {
++            ReleaseChannel::Nightly => nightly_build(version)
++                .is_some_and(|(_, sha)| self.commit_sha.as_deref() == Some(sha)),
++            // The running version carries the channel as build metadata,
++            // which official versions don't.
++            _ => {
++                (self.version.major, self.version.minor, self.version.patch)
++                    == (version.major, version.minor, version.patch)
++            }
++        }
++    }
++
 +    fn older_than(&self, version: &str) -> Result<Option<Version>> {
 +        AutoUpdater::check_if_fetched_version_is_newer(
 +            self.release_channel,
@@ -318,7 +400,10 @@ index 0000000..9baf6be
 +struct NativeBuildConfig {
 +    channel: Channel,
 +    repository: String,
++    /// The CPU to install builds for.
 +    cpu: String,
++    /// The CPU the running build was made for.
++    installed_cpu: String,
 +    /// Service that dispatches the build workflow on behalf of clients, so
 +    /// no GitHub credential has to be embedded in the binary.
 +    request_url: Option<String>,
@@ -559,6 +644,7 @@ index 0000000..9baf6be
 +            channel,
 +            repository,
 +            cpu,
++            installed_cpu: embedded_cpu.to_string(),
 +            request_url,
 +        }))
 +    }
@@ -653,12 +739,14 @@ index 0000000..9baf6be
 +    /// The published build for this CPU, if it is the one to install: for
 +    /// stable, `official_version`; for nightly, any build newer than the
 +    /// running one (the workflow builds whatever nightly is current when it
-+    /// starts, which may differ from the one seen here).
++    /// starts, which may differ from the one seen here), or the running one
++    /// too when `rebuild` asks for the running version built for this CPU.
 +    async fn published_build(
 +        &self,
 +        client: &Arc<HttpClientWithUrl>,
 +        official_version: &Version,
 +        installed: &Installed,
++        rebuild: bool,
 +    ) -> Result<Option<ReleaseAsset>> {
 +        let url = self.metadata_url(official_version);
 +        let mut response = client.get(&url, AsyncBody::default(), true).await?;
@@ -694,7 +782,10 @@ index 0000000..9baf6be
 +        }
 +        let wanted = match self.channel {
 +            Channel::Stable => &version == official_version,
-+            Channel::Nightly => installed.older_than(&metadata.version)?.is_some(),
++            Channel::Nightly => {
++                installed.older_than(&metadata.version)?.is_some()
++                    || (rebuild && installed.is_version(&version))
++            }
 +        };
 +        if !wanted {
 +            return Ok(None);
@@ -736,6 +827,7 @@ index 0000000..9baf6be
 +            run_url: run.html_url.clone(),
 +            failed_step: failed_step.map(ToOwned::to_owned),
 +            retryable,
++            same_version: false,
 +        };
 +        match run.conclusion.as_deref() {
 +            Some("failure" | "cancelled") => {}
@@ -873,12 +965,14 @@ index 0000000..9baf6be
 +    /// GitHub Actions when nobody has. Returns `None` after setting
 +    /// `AutoUpdateStatus::BuildFailed` when the latest build of `version`
 +    /// failed, unless the user asked to build it again or the repository
-+    /// changed the build since (see `build_changed_since`).
++    /// changed the build since (see `build_changed_since`). `rebuild` is set
++    /// when `version` is the running one, to build it for this CPU.
 +    async fn wait_for_build(
 +        &self,
 +        this: &Entity<AutoUpdater>,
 +        version: &Version,
 +        installed: &Installed,
++        rebuild: bool,
 +        client: &Arc<HttpClientWithUrl>,
 +        cx: &mut AsyncApp,
 +    ) -> Result<Option<ReleaseAsset>> {
@@ -905,7 +999,10 @@ index 0000000..9baf6be
 +        let mut waited_run_polls = 0;
 +
 +        loop {
-+            if let Some(asset) = self.published_build(client, version, installed).await? {
++            if let Some(asset) = self
++                .published_build(client, version, installed, rebuild)
++                .await?
++            {
 +                return Ok(Some(asset));
 +            }
 +
@@ -957,7 +1054,10 @@ index 0000000..9baf6be
 +                        )));
 +                    }
 +                } else if !retry_requested && self.is_run_of(client, run, version).await? {
-+                    let failure = self.run_failure(client, run).await?;
++                    let failure = BuildFailure {
++                        same_version: rebuild,
++                        ..self.run_failure(client, run).await?
++                    };
 +                    let changed = self
 +                        .build_changed_since(client, run)
 +                        .await
@@ -969,10 +1069,14 @@ index 0000000..9baf6be
 +                            false
 +                        });
 +                    if !changed {
++                        let kind = if failure.retryable {
++                            "retryable"
++                        } else {
++                            "permanent"
++                        };
 +                        log::warn!(
-+                            "native auto-update: the build of v{version} for {} failed ({}), waiting for the user: {}",
++                            "native auto-update: the build of v{version} for {} failed ({kind}), waiting for the user: {}",
 +                            self.target(),
-+                            if failure.retryable { "retryable" } else { "permanent" },
 +                            run.html_url
 +                        );
 +                        this.update(cx, |this, cx| {
@@ -1016,6 +1120,8 @@ index 0000000..9baf6be
 +            this.status = AutoUpdateStatus::Building {
 +                version: version.clone(),
 +                run_url: run_url.to_string(),
++                cpu: self.cpu.clone(),
++                installed_cpu: self.installed_cpu.clone(),
 +            };
 +            cx.notify();
 +        });
@@ -1480,6 +1586,7 @@ index 0000000..9baf6be
 +            channel: Channel::Stable,
 +            repository: "owner/name".to_string(),
 +            cpu: "znver4".to_string(),
++            installed_cpu: "x86-64".to_string(),
 +            request_url: None,
 +        }
 +    }
@@ -1575,6 +1682,28 @@ index 0000000..9baf6be
 +    }
 +
 +    #[test]
++    fn test_installed_is_version() {
++        let version = |version: &str| -> Version { version.parse().expect("invalid version") };
++        let stable = Installed {
++            release_channel: ReleaseChannel::Stable,
++            commit_sha: None,
++            version: version("1.30.2+stable"),
++        };
++        assert!(stable.is_version(&version("1.30.2")));
++        assert!(!stable.is_version(&version("1.30.3")));
++
++        let sha = "ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf";
++        let other_sha = "14d9a4189f058d8736339b06ff2340101eaea5af";
++        let nightly = Installed {
++            release_channel: ReleaseChannel::Nightly,
++            commit_sha: Some(sha.to_string()),
++            version: version(&format!("1.32.0+nightly.3548.{sha}")),
++        };
++        assert!(nightly.is_version(&version(&format!("1.32.0+nightly.3548.{sha}"))));
++        assert!(!nightly.is_version(&version(&format!("1.32.0+nightly.3549.{other_sha}"))));
++    }
++
++    #[test]
 +    fn test_nightly_build() {
 +        let sha = "ed8dc1b6ca115f3ce70117ebb448dfb61ea030bf";
 +        let version: Version = format!("1.32.0+nightly.3548.{sha}").parse().unwrap();
@@ -1585,12 +1714,93 @@ index 0000000..9baf6be
 +        assert_eq!(nightly_build(&short_sha), None);
 +    }
 +}
-diff --git a/crates/title_bar/src/native_update.rs b/crates/title_bar/src/native_update.rs
+diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
+index ba50023..69ea8fb 100644
+--- a/crates/title_bar/src/title_bar.rs
++++ b/crates/title_bar/src/title_bar.rs
+@@ -1177,6 +1177,8 @@ impl TitleBar {
+                 let auto_updater = auto_update::AutoUpdater::get(cx);
+                 let label = match auto_updater.map(|auto_update| auto_update.read(cx).status()) {
+                     Some(AutoUpdateStatus::Updated { .. }) => "Please restart Zed to Collaborate",
++                    Some(AutoUpdateStatus::Building { .. }) => "Updating...",
++                    Some(AutoUpdateStatus::BuildFailed { .. }) => "Please update Zed to Collaborate",
+                     Some(AutoUpdateStatus::Installing { .. })
+                     | Some(AutoUpdateStatus::Downloading { .. })
+                     | Some(AutoUpdateStatus::Checking) => "Updating...",
+diff --git a/crates/title_bar/src/update_version.rs b/crates/title_bar/src/update_version.rs
+index b5164b2..95e456b 100644
+--- a/crates/title_bar/src/update_version.rs
++++ b/crates/title_bar/src/update_version.rs
+@@ -88,7 +88,37 @@ impl UpdateVersion {
+             AutoUpdateStatus::Updated { .. } => AutoUpdateStatus::Errored {
+                 error: Arc::new(anyhow!("Network timeout")),
+             },
+-            AutoUpdateStatus::Errored { .. } => AutoUpdateStatus::Idle,
++            AutoUpdateStatus::Errored { .. } => AutoUpdateStatus::Building {
++                version: Version::new(1, 99, 0),
++                run_url: "https://github.com".to_string(),
++                cpu: "znver4".to_string(),
++                installed_cpu: "x86-64".to_string(),
++            },
++            AutoUpdateStatus::Building { .. } => AutoUpdateStatus::BuildFailed {
++                version: Version::new(1, 99, 0),
++                failure: auto_update::BuildFailure {
++                    run_url: "https://github.com".to_string(),
++                    failed_step: Some("Download crates".to_string()),
++                    retryable: true,
++                    same_version: true,
++                },
++            },
++            AutoUpdateStatus::BuildFailed {
++                failure:
++                    auto_update::BuildFailure {
++                        retryable: true, ..
++                    },
++                ..
++            } => AutoUpdateStatus::BuildFailed {
++                version: Version::new(1, 99, 0),
++                failure: auto_update::BuildFailure {
++                    run_url: "https://github.com".to_string(),
++                    failed_step: Some("Apply patch".to_string()),
++                    retryable: false,
++                    same_version: false,
++                },
++            },
++            AutoUpdateStatus::BuildFailed { .. } => AutoUpdateStatus::Idle,
+         };
+ 
+         self.status = next_state;
+@@ -172,10 +202,24 @@ impl Render for UpdateVersion {
+                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
+                     .into_any_element()
+             }
++            AutoUpdateStatus::Building {
++                version,
++                run_url,
++                cpu,
++                installed_cpu,
++            } => native_update::building(version, run_url, cpu, installed_cpu),
++            AutoUpdateStatus::BuildFailed { version, failure } => native_update::build_failed(
++                version,
++                failure,
++                cx.listener(|this, _, _window, cx| this.dismiss(cx)),
++            ),
+             AutoUpdateStatus::Idle | AutoUpdateStatus::Checking { .. } => Empty.into_any_element(),
+         }
+     }
+ }
++
++mod native_update;
++
+ #[cfg(test)]
+ mod tests {
+     use semver::Version;
+diff --git a/crates/title_bar/src/update_version/native_update.rs b/crates/title_bar/src/update_version/native_update.rs
 new file mode 100644
-index 0000000..bcee14d
+index 0000000..f6a6202
 --- /dev/null
-+++ b/crates/title_bar/src/native_update.rs
-@@ -0,0 +1,73 @@
++++ b/crates/title_bar/src/update_version/native_update.rs
+@@ -0,0 +1,88 @@
 +//! Title bar buttons for the statuses of native builds (see `native_release`
 +//! in the auto_update crate), apart from upstream's so the patch barely
 +//! touches `update_version.rs`.
@@ -1600,12 +1810,22 @@ index 0000000..bcee14d
 +use semver::Version;
 +use ui::{UpdateButton, prelude::*};
 +
-+pub(crate) fn building(version: &Version, run_url: &str) -> AnyElement {
++pub(crate) fn building(
++    version: &Version,
++    run_url: &str,
++    cpu: &str,
++    installed_cpu: &str,
++) -> AnyElement {
 +    let run_url = run_url.to_string();
++    let target = if cpu == installed_cpu {
++        format!("for {cpu}")
++    } else {
++        format!("optimized for {cpu} (this build is for {installed_cpu})")
++    };
 +    UpdateButton::new(IconName::LoadCircle, "Building Zed Update…")
 +        .icon_animate(true)
 +        .tooltip(format!(
-+            "Building version {version} for this CPU on GitHub Actions, which can take several hours. Click to follow the build."
++            "Building version {version} {target} on GitHub Actions, which can take several hours. Click to follow the build."
 +        ))
 +        .on_click(move |_, _, cx| cx.open_url(&run_url))
 +        .into_any_element()
@@ -1621,6 +1841,13 @@ index 0000000..bcee14d
 +        None => format!("The build of version {version} for this CPU failed."),
 +    };
 +    let run_url = failure.run_url.clone();
++    let official_tooltip = if failure.same_version {
++        format!(
++            "You already have version {version}: the official release would only replace this build with the same version without native updates, for good. To get native builds again, you would have to install a bootstrap build."
++        )
++    } else {
++        "Installs the official Zed release instead. Later updates will be official too: to get native builds again, install a bootstrap build.".to_string()
++    };
 +    let retry_button = UpdateButton::new(IconName::RotateCw, "Retry Build");
 +    let retry_button = if failure.retryable {
 +        retry_button
@@ -1649,9 +1876,7 @@ index 0000000..bcee14d
 +        .child(retry_button)
 +        .child(
 +            UpdateButton::new(IconName::Download, "Install Official")
-+                .tooltip(
-+                    "Installs the official Zed release instead. Later updates will be official too: to get native builds again, install a bootstrap build.",
-+                )
++                .tooltip(official_tooltip)
 +                .on_click(|_, _, cx| {
 +                    if let Some(auto_updater) = AutoUpdater::get(cx) {
 +                        auto_updater.update(cx, |auto_updater, cx| {
@@ -1664,77 +1889,3 @@ index 0000000..bcee14d
 +        )
 +        .into_any_element()
 +}
-diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
-index ba50023..714f37e 100644
---- a/crates/title_bar/src/title_bar.rs
-+++ b/crates/title_bar/src/title_bar.rs
-@@ -1,4 +1,5 @@
- mod application_menu;
-+mod native_update;
- pub mod collab;
- mod onboarding_banner;
- mod plan_chip;
-@@ -1177,6 +1178,8 @@ impl TitleBar {
-                 let auto_updater = auto_update::AutoUpdater::get(cx);
-                 let label = match auto_updater.map(|auto_update| auto_update.read(cx).status()) {
-                     Some(AutoUpdateStatus::Updated { .. }) => "Please restart Zed to Collaborate",
-+                    Some(AutoUpdateStatus::Building { .. }) => "Updating...",
-+                    Some(AutoUpdateStatus::BuildFailed { .. }) => "Please update Zed to Collaborate",
-                     Some(AutoUpdateStatus::Installing { .. })
-                     | Some(AutoUpdateStatus::Downloading { .. })
-                     | Some(AutoUpdateStatus::Checking) => "Updating...",
-diff --git a/crates/title_bar/src/update_version.rs b/crates/title_bar/src/update_version.rs
-index b5164b2..477a253 100644
---- a/crates/title_bar/src/update_version.rs
-+++ b/crates/title_bar/src/update_version.rs
-@@ -88,7 +88,32 @@ impl UpdateVersion {
-             AutoUpdateStatus::Updated { .. } => AutoUpdateStatus::Errored {
-                 error: Arc::new(anyhow!("Network timeout")),
-             },
--            AutoUpdateStatus::Errored { .. } => AutoUpdateStatus::Idle,
-+            AutoUpdateStatus::Errored { .. } => AutoUpdateStatus::Building {
-+                version: Version::new(1, 99, 0),
-+                run_url: "https://github.com".to_string(),
-+            },
-+            AutoUpdateStatus::Building { .. } => AutoUpdateStatus::BuildFailed {
-+                version: Version::new(1, 99, 0),
-+                failure: auto_update::BuildFailure {
-+                    run_url: "https://github.com".to_string(),
-+                    failed_step: Some("Download crates".to_string()),
-+                    retryable: true,
-+                },
-+            },
-+            AutoUpdateStatus::BuildFailed {
-+                failure: auto_update::BuildFailure {
-+                    retryable: true, ..
-+                },
-+                ..
-+            } => AutoUpdateStatus::BuildFailed {
-+                version: Version::new(1, 99, 0),
-+                failure: auto_update::BuildFailure {
-+                    run_url: "https://github.com".to_string(),
-+                    failed_step: Some("Apply patch".to_string()),
-+                    retryable: false,
-+                },
-+            },
-+            AutoUpdateStatus::BuildFailed { .. } => AutoUpdateStatus::Idle,
-         };
- 
-         self.status = next_state;
-@@ -172,6 +197,16 @@ impl Render for UpdateVersion {
-                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
-                     .into_any_element()
-             }
-+            AutoUpdateStatus::Building { version, run_url } => {
-+                crate::native_update::building(version, run_url)
-+            }
-+            AutoUpdateStatus::BuildFailed { version, failure } => {
-+                crate::native_update::build_failed(
-+                    version,
-+                    failure,
-+                    cx.listener(|this, _, _window, cx| this.dismiss(cx)),
-+                )
-+            }
-             AutoUpdateStatus::Idle | AutoUpdateStatus::Checking { .. } => Empty.into_any_element(),
-         }
-     }
