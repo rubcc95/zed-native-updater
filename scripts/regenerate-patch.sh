@@ -12,7 +12,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 work="$repo_root/.work/zed"
 patch_file="$repo_root/native-auto-update.patch"
 # Only the paths touched by the patch are included, nothing else from the checkout.
-paths=(crates/auto_update)
+paths=(crates/auto_update crates/title_bar)
 
 if [[ $# -ge 1 ]]; then
     if [[ $1 == nightly ]]; then ref=nightly; else ref="v$1"; fi

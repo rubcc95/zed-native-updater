@@ -1,41 +1,97 @@
 diff --git a/crates/auto_update/src/auto_update.rs b/crates/auto_update/src/auto_update.rs
-index 38324d5..ada8f21 100644
+index 38324d5..bb06c5b 100644
 --- a/crates/auto_update/src/auto_update.rs
 +++ b/crates/auto_update/src/auto_update.rs
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,7 @@
 +mod native_release;
++
++pub use native_release::BuildFailure;
 +
  use anyhow::{Context as _, Result};
  use client::Client;
  use db::kvp::KeyValueStore;
-@@ -758,6 +760,7 @@ impl AutoUpdater {
+@@ -138,6 +142,17 @@ pub enum AutoUpdateStatus {
+     Errored {
+         error: Arc<anyhow::Error>,
+     },
++    /// Waiting for GitHub Actions to build `version` for this CPU.
++    Building {
++        version: Version,
++        run_url: String,
++    },
++    /// The build of `version` for this CPU failed: nothing is installed until
++    /// the user picks what to do.
++    BuildFailed {
++        version: Version,
++        failure: BuildFailure,
++    },
+ }
+ 
+ impl PartialEq for AutoUpdateStatus {
+@@ -162,6 +177,20 @@ impl PartialEq for AutoUpdateStatus {
+             (AutoUpdateStatus::Errored { error: e1 }, AutoUpdateStatus::Errored { error: e2 }) => {
+                 e1.to_string() == e2.to_string()
+             }
++            (
++                AutoUpdateStatus::Building { version: v1, .. },
++                AutoUpdateStatus::Building { version: v2, .. },
++            ) => v1 == v2,
++            (
++                AutoUpdateStatus::BuildFailed {
++                    version: v1,
++                    failure: f1,
++                },
++                AutoUpdateStatus::BuildFailed {
++                    version: v2,
++                    failure: f2,
++                },
++            ) => v1 == v2 && f1 == f2,
+             _ => false,
+         }
+     }
+@@ -477,6 +506,7 @@ impl AutoUpdater {
+         if !matches!(
+             self.status,
+             AutoUpdateStatus::Checking | AutoUpdateStatus::Downloading { .. }
++                | AutoUpdateStatus::Building { .. }
+         ) {
+             return;
+         }
+@@ -758,6 +788,11 @@ impl AutoUpdater {
  
          let fetched_release_data =
              Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
-+        let fetched_release_data = native_release::resolve(&this, fetched_release_data, cx).await?;
++        let Some(fetched_release_data) =
++            native_release::resolve(&this, fetched_release_data, cx).await?
++        else {
++            return Ok(());
++        };
          let fetched_version = fetched_release_data.clone().version;
          let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
          let newer_version = Self::check_if_fetched_version_is_newer(
 diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
 new file mode 100644
-index 0000000..461d89e
+index 0000000..ea49c55
 --- /dev/null
 +++ b/crates/auto_update/src/native_release.rs
-@@ -0,0 +1,1372 @@
+@@ -0,0 +1,1509 @@
 +//! Native builds: swaps the official release for one compiled for this CPU by
 +//! the zed-native-updater workflow, building it on GitHub Actions if needed.
 +//!
-+//! If the build can't be made, the official release is installed instead, so
-+//! nobody is stuck on an old version. That leaves the native update flow for
-+//! good: official builds don't contain this module.
++//! While the build runs the status is `Building`. If it fails, the status is
++//! `BuildFailed` and nothing is installed until the user picks what to do:
++//! request the build again (only offered when that may work) or install the
++//! official release, which leaves the native update flow for good because
++//! official builds don't contain this module. A failure is set aside, and the
++//! build requested again, once the zed-native-updater repository changes the
++//! files the build uses (see `BUILD_PATHS`).
 +//!
-+//! Upstream code only calls `resolve` once, right after fetching the official
-+//! release, so the patch barely touches it: deciding whether it is newer,
-+//! downloading, installing and "Restart to Update" are all upstream's.
++//! Deciding whether a release is newer, downloading, installing and
++//! "Restart to Update" are all upstream's.
 +
 +use crate::{AutoUpdateStatus, AutoUpdater, MissingDependencyError, ReleaseAsset, UpdateCheckType};
 +use anyhow::{Context as _, Result};
-+use gpui::{AsyncApp, Entity};
++use gpui::{AsyncApp, Context, Entity};
 +use http_client::{
 +    AsyncBody, HttpClient, HttpClientWithUrl, HttpRequestExt, Method, RedirectPolicy, StatusCode,
 +    http::request::Builder,
@@ -61,14 +117,11 @@ index 0000000..461d89e
 +// run can take a few minutes before its metadata is served (raw.githubusercontent.com
 +// caches responses).
 +const MAX_DISPATCH_POLLS: usize = 20;
-+// Failed builds of a version before giving up on it, when the failures are
-+// worth retrying. Any other failure gives up at once.
-+const MAX_FAILED_BUILDS: usize = 2;
 +// Must match the step names in build.yml ("Download" covers every download
 +// step). These steps depend on GitHub and the network, so running them again
-+// may work. The others would most likely fail
-+// the same way until the patch or the workflow is updated; that includes steps
-+// missing from this list.
++// may work, and the user is offered to. The others would fail the same way
++// until the patch or the workflow is updated; that includes steps missing from
++// this list.
 +const RETRYABLE_STEPS: &[&str] = &[
 +    "Set up job",
 +    "Run actions/checkout",
@@ -78,14 +131,65 @@ index 0000000..461d89e
 +    "Download",
 +    "Publish to release",
 +];
-+// Part of the annotation GitHub leaves on a job that ran out of time.
-+const TIMEOUT_ANNOTATION: &str = "exceeded the maximum execution time";
++// Files of the zed-native-updater repository the build depends on. A change
++// to any of them since a failed run may have fixed it, so the build is
++// requested again without asking.
++const BUILD_PATHS: &[&str] = &[
++    "native-auto-update.patch",
++    "scripts/",
++    ".github/workflows/build.yml",
++];
 +
 +/// The last release handed to upstream in this session. Once there is one,
 +/// upstream has installed it (and waits for a restart) or failed to, so no
 +/// more builds are requested until Zed restarts: a build takes hours, and
 +/// waiting for it would hide "Restart to Update".
 +static HANDED_OFF: Mutex<Option<ReleaseAsset>> = Mutex::new(None);
++
++/// What the user picked after a failed build, until it is acted on.
++static CHOICE: Mutex<Option<Choice>> = Mutex::new(None);
++
++#[derive(Clone, Debug, PartialEq)]
++enum Choice {
++    /// Request the build of this version again despite its failure.
++    Retry(Version),
++    /// Install the official release, for the rest of the session.
++    Official,
++}
++
++/// Why the build of a version failed, shown with `AutoUpdateStatus::BuildFailed`.
++#[derive(Clone, Debug, PartialEq)]
++pub struct BuildFailure {
++    pub run_url: String,
++    /// `None` when GitHub didn't report a failed step, e.g. a lost runner.
++    pub failed_step: Option<String>,
++    /// Whether running the build again may work.
++    pub retryable: bool,
++}
++
++impl AutoUpdater {
++    /// Requests the failed build again. Does nothing unless the build failed
++    /// in a way a new run may fix.
++    pub fn retry_native_build(&mut self, cx: &mut Context<Self>) {
++        let AutoUpdateStatus::BuildFailed { version, failure } = &self.status else {
++            return;
++        };
++        if !failure.retryable {
++            return;
++        }
++        *choice() = Some(Choice::Retry(version.clone()));
++        self.poll(UpdateCheckType::Manual, cx);
++    }
++
++    /// Installs the official release instead of the build that failed.
++    pub fn install_official_release(&mut self, cx: &mut Context<Self>) {
++        if !matches!(self.status, AutoUpdateStatus::BuildFailed { .. }) {
++            return;
++        }
++        *choice() = Some(Choice::Official);
++        self.poll(UpdateCheckType::Manual, cx);
++    }
++}
 +
 +/// Errors the user has to act on (fix the patch, re-run the workflow). Upstream
 +/// shows this error type even for automatic checks.
@@ -99,28 +203,32 @@ index 0000000..461d89e
 +        .unwrap_or_else(|poisoned| poisoned.into_inner())
 +}
 +
++fn choice() -> std::sync::MutexGuard<'static, Option<Choice>> {
++    CHOICE
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
 +/// Called by `AutoUpdater::update` with the release from the official API.
-+/// Returns it unchanged for non-native builds or when there is nothing newer,
-+/// so upstream reaches the same conclusion; otherwise returns the native build
-+/// for this CPU, waiting for it to be built if needed. If it can't be built,
-+/// returns the official release after all.
++/// Returns it unchanged for non-native builds, when there is nothing newer
++/// (so upstream reaches the same conclusion) or when the user chose the
++/// official release; otherwise returns the native build for this CPU, waiting
++/// for it to be built if needed. Returns `None` when the build failed, after
++/// setting `AutoUpdateStatus::BuildFailed`, so nothing is installed until the
++/// user picks what to do.
 +pub(crate) async fn resolve(
 +    this: &Entity<AutoUpdater>,
 +    official: ReleaseAsset,
 +    cx: &mut AsyncApp,
-+) -> Result<ReleaseAsset> {
++) -> Result<Option<ReleaseAsset>> {
 +    let release_channel =
 +        cx.update(|cx| ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable));
 +    let Some(config) = NativeBuildConfig::load(release_channel).await? else {
-+        return Ok(official);
++        return Ok(Some(official));
 +    };
 +
-+    let (installed_version, check_type, client) = this.read_with(cx, |this, _| {
-+        (
-+            this.current_version.clone(),
-+            this.update_check_type,
-+            this.client.http_client(),
-+        )
++    let (installed_version, client) = this.read_with(cx, |this, _| {
++        (this.current_version.clone(), this.client.http_client())
 +    });
 +    let installed = Installed {
 +        release_channel,
@@ -129,7 +237,7 @@ index 0000000..461d89e
 +    };
 +
 +    if installed.older_than(&official.version)?.is_none() {
-+        return Ok(official);
++        return Ok(Some(official));
 +    }
 +    let official_version: Version = official
 +        .version
@@ -137,18 +245,28 @@ index 0000000..461d89e
 +        .with_context(|| format!("invalid official version {:?}", official.version))?;
 +
 +    let previous = handed_off().clone();
++    let official_chosen = choice().as_ref() == Some(&Choice::Official);
 +    let asset = match previous {
 +        Some(previous) => config
 +            .published_build(&client, &official_version, &installed)
 +            .await?
 +            .unwrap_or(previous),
-+        None => config
-+            .wait_for_build(this, &official_version, &installed, check_type, &client, cx)
++        None if official_chosen => {
++            log::info!(
++                "native auto-update: installing the official release v{official_version}, as requested"
++            );
++            official
++        }
++        None => match config
++            .wait_for_build(this, &official_version, &installed, &client, cx)
 +            .await?
-+            .unwrap_or(official),
++        {
++            Some(asset) => asset,
++            None => return Ok(None),
++        },
 +    };
 +    *handed_off() = Some(asset.clone());
-+    Ok(asset)
++    Ok(Some(asset))
 +}
 +
 +/// What is running, to tell whether a published build is newer, with the
@@ -230,6 +348,20 @@ index 0000000..461d89e
 +    conclusion: Option<String>,
 +    html_url: String,
 +    created_at: String,
++    /// The zed-native-updater commit the run was made from.
++    head_sha: String,
++    head_branch: String,
++}
++
++#[derive(Deserialize)]
++struct CompareResponse {
++    #[serde(default)]
++    files: Vec<ChangedFile>,
++}
++
++#[derive(Deserialize)]
++struct ChangedFile {
++    filename: String,
 +}
 +
 +#[derive(Deserialize)]
@@ -268,7 +400,6 @@ index 0000000..461d89e
 +    conclusion: Option<String>,
 +    #[serde(default)]
 +    steps: Vec<WorkflowStep>,
-+    check_run_url: String,
 +}
 +
 +#[derive(Deserialize)]
@@ -277,38 +408,35 @@ index 0000000..461d89e
 +    conclusion: Option<String>,
 +}
 +
-+#[derive(Deserialize)]
-+struct Annotation {
-+    message: Option<String>,
-+}
-+
-+#[derive(Clone, Copy, Debug, PartialEq)]
-+enum Failure {
-+    /// Running the build again may work.
-+    Retryable,
-+    /// Running the build again would fail the same way.
-+    Permanent,
-+}
-+
-+/// Why a job with a `failure` conclusion failed.
-+fn classify_failed_job(job: &WorkflowJob) -> Failure {
++/// The step that made a job with a `failure` conclusion fail, if any, and
++/// whether running the build again may work.
++fn classify_failed_job(job: &WorkflowJob) -> (Option<&str>, bool) {
 +    let failed_step = job
 +        .steps
 +        .iter()
 +        .find(|step| matches!(step.conclusion.as_deref(), Some("failure" | "timed_out")));
 +    match failed_step {
 +        // The job failed without any step failing: the runner was lost.
-+        None => Failure::Retryable,
-+        Some(step)
-+            if step.conclusion.as_deref() == Some("timed_out")
++        None => (None, true),
++        Some(step) => {
++            let retryable = step.conclusion.as_deref() == Some("timed_out")
 +                || RETRYABLE_STEPS
 +                    .iter()
-+                    .any(|name| step.name.starts_with(name)) =>
-+        {
-+            Failure::Retryable
++                    .any(|name| step.name.starts_with(name));
++            (Some(step.name.as_str()), retryable)
 +        }
-+        Some(_) => Failure::Permanent,
 +    }
++}
++
++/// Whether a change to `filename` may fix a build that failed before it.
++fn affects_build(filename: &str) -> bool {
++    BUILD_PATHS.iter().any(|path| {
++        if path.ends_with('/') {
++            filename.starts_with(path)
++        } else {
++            filename == *path
++        }
++    })
 +}
 +
 +/// The workflow always builds the current version of the channel, so the
@@ -597,89 +725,65 @@ index 0000000..461d89e
 +            .collect())
 +    }
 +
-+    /// Whether a job was cancelled for running out of time, which GitHub
-+    /// doesn't tell apart from a manual cancellation in its conclusion.
-+    async fn job_timed_out(
-+        &self,
-+        client: &Arc<HttpClientWithUrl>,
-+        job: &WorkflowJob,
-+    ) -> Result<bool> {
-+        let url = format!("{}/annotations", job.check_run_url);
-+        let annotations: Vec<Annotation> = self.get_json(client, &url).await?;
-+        Ok(annotations.iter().any(|annotation| {
-+            annotation
-+                .message
-+                .as_deref()
-+                .is_some_and(|message| message.contains(TIMEOUT_ANNOTATION))
-+        }))
-+    }
-+
-+    /// How `run` failed, or `None` if it didn't: it is still running, it
-+    /// succeeded or someone cancelled it.
++    /// Why `run`, which completed without success, failed.
 +    async fn run_failure(
 +        &self,
 +        client: &Arc<HttpClientWithUrl>,
 +        run: &WorkflowRun,
-+    ) -> Result<Option<Failure>> {
++    ) -> Result<BuildFailure> {
++        let failure = |failed_step: Option<&str>, retryable| BuildFailure {
++            run_url: run.html_url.clone(),
++            failed_step: failed_step.map(ToOwned::to_owned),
++            retryable,
++        };
 +        match run.conclusion.as_deref() {
 +            Some("failure" | "cancelled") => {}
-+            Some("timed_out" | "startup_failure") => return Ok(Some(Failure::Retryable)),
-+            Some("action_required") => return Ok(Some(Failure::Permanent)),
-+            _ => return Ok(None),
++            // The workflow needs approval in the repository.
++            Some("action_required") => return Ok(failure(None, false)),
++            // `timed_out`, `startup_failure` and whatever GitHub may add.
++            _ => return Ok(failure(None, true)),
 +        }
 +        let url = format!(
 +            "https://api.github.com/repos/{}/actions/runs/{}/jobs",
 +            self.repository, run.id
 +        );
 +        let response: WorkflowJobsResponse = self.get_json(client, &url).await?;
-+        let mut failure = None;
++        let mut retryable_failure = None;
 +        for job in &response.jobs {
-+            let job_failure = match job.conclusion.as_deref() {
++            let (failed_step, retryable) = match job.conclusion.as_deref() {
 +                Some("failure") => classify_failed_job(job),
-+                Some("timed_out") => Failure::Retryable,
-+                // Running out of time is the only cancellation that counts.
-+                Some("cancelled") if self.job_timed_out(client, job).await? => Failure::Retryable,
++                // Cancelled by someone or for running out of time, which
++                // GitHub doesn't tell apart in the conclusion.
++                Some("timed_out" | "cancelled") => (None, true),
 +                _ => continue,
 +            };
-+            if job_failure == Failure::Permanent {
-+                return Ok(Some(Failure::Permanent));
++            if !retryable {
++                return Ok(failure(failed_step, false));
 +            }
-+            failure = Some(job_failure);
++            if retryable_failure.is_none() {
++                retryable_failure = Some(failure(failed_step, true));
++            }
 +        }
 +        // A failed run whose jobs don't explain it is GitHub's fault.
-+        if failure.is_none() && run.conclusion.as_deref() == Some("failure") {
-+            failure = Some(Failure::Retryable);
-+        }
-+        Ok(failure)
++        Ok(retryable_failure.unwrap_or_else(|| failure(None, true)))
 +    }
 +
-+    /// Whether to stop requesting builds of the version published at
-+    /// `published_at`: one of them failed for good, or too many failed. Run
-+    /// titles don't carry the version, so the date is how runs of older
-+    /// versions are told apart.
-+    async fn should_give_up(
++    /// Whether the zed-native-updater repository changed a file the build
++    /// uses since `run` was made, which may have fixed it.
++    async fn build_changed_since(
 +        &self,
 +        client: &Arc<HttpClientWithUrl>,
-+        runs: &[WorkflowRun],
-+        published_at: &str,
++        run: &WorkflowRun,
 +    ) -> Result<bool> {
-+        let mut failures = 0;
-+        // Both timestamps use GitHub's fixed `YYYY-MM-DDTHH:MM:SSZ` format,
-+        // so string order is chronological order.
-+        for run in runs
++        let url = format!(
++            "https://api.github.com/repos/{}/compare/{}...{}",
++            self.repository, run.head_sha, run.head_branch
++        );
++        let comparison: CompareResponse = self.get_json(client, &url).await?;
++        Ok(comparison
++            .files
 +            .iter()
-+            .filter(|run| run.created_at.as_str() >= published_at)
-+        {
-+            match self.run_failure(client, run).await? {
-+                Some(Failure::Permanent) => return Ok(true),
-+                Some(Failure::Retryable) => failures += 1,
-+                None => {}
-+            }
-+            if failures >= MAX_FAILED_BUILDS {
-+                return Ok(true);
-+            }
-+        }
-+        Ok(false)
++            .any(|file| affects_build(&file.filename)))
 +    }
 +
 +    /// When `version` was published upstream (for nightly, the date of its
@@ -707,6 +811,21 @@ index 0000000..461d89e
 +                Ok(commit.commit.committer.date)
 +            }
 +        }
++    }
++
++    /// Whether `run` was made after `version` was published, so it built that
++    /// version or a later one. Run titles don't carry the version, so the date
++    /// is how runs of older versions are told apart.
++    async fn is_run_of(
++        &self,
++        client: &Arc<HttpClientWithUrl>,
++        run: &WorkflowRun,
++        version: &Version,
++    ) -> Result<bool> {
++        let published_at = self.published_at(client, version).await?;
++        // Both timestamps use GitHub's fixed `YYYY-MM-DDTHH:MM:SSZ` format,
++        // so string order is chronological order.
++        Ok(run.created_at >= published_at)
 +    }
 +
 +    async fn dispatch_build(&self, client: &Arc<HttpClientWithUrl>, version: &Version) -> Result<()> {
@@ -750,25 +869,37 @@ index 0000000..461d89e
 +    }
 +
 +    /// Waits until a build for this CPU is published, requesting it from
-+    /// GitHub Actions when nobody has. Returns `None` when it gives up on
-+    /// building `version` (see `should_give_up`). A manual check requests it
-+    /// once more before giving up.
++    /// GitHub Actions when nobody has. Returns `None` after setting
++    /// `AutoUpdateStatus::BuildFailed` when the latest build of `version`
++    /// failed, unless the user asked to build it again or the repository
++    /// changed the build since (see `build_changed_since`).
 +    async fn wait_for_build(
 +        &self,
 +        this: &Entity<AutoUpdater>,
 +        version: &Version,
 +        installed: &Installed,
-+        mut check_type: UpdateCheckType,
 +        client: &Arc<HttpClientWithUrl>,
 +        cx: &mut AsyncApp,
 +    ) -> Result<Option<ReleaseAsset>> {
-+        // `Some(previous_run_id)` once this loop has dispatched a build, so the
-+        // run we requested can be told apart from older runs of the same title.
++        let mut retry_requested = {
++            let mut choice = choice();
++            match choice.take() {
++                Some(Choice::Retry(retried)) => &retried == version,
++                other => {
++                    *choice = other;
++                    false
++                }
++            }
++        };
++        // `Some(previous_run_id)` once this loop has dispatched a build, until
++        // GitHub lists it, so it can be told apart from older runs of the same
++        // title.
 +        let mut dispatched_after_run: Option<Option<u64>> = None;
 +        let mut dispatch_polls = 0;
-+        // A run someone else started that this loop waited on. Its metadata can
-+        // take a few minutes to show up through raw.githubusercontent.com's
-+        // cache, so it gets a grace period before a new build is requested.
++        let mut requested_run: Option<u64> = None;
++        // The last run seen running. Once it succeeds, its metadata can take a
++        // few minutes to show up through raw.githubusercontent.com's cache, so
++        // it gets a grace period before a new build is requested.
 +        let mut waited_run: Option<u64> = None;
 +        let mut waited_run_polls = 0;
 +
@@ -781,85 +912,96 @@ index 0000000..461d89e
 +            let latest_run = runs.first();
 +
 +            if let Some(previous_run_id) = dispatched_after_run {
-+                let requested_run = latest_run.filter(|run| Some(run.id) != previous_run_id);
-+                match requested_run {
-+                    Some(run) if run.is_active() => {
-+                        self.set_waiting(this, version, &run.html_url, cx);
-+                        cx.background_executor().timer(BUILD_POLL_INTERVAL).await;
-+                    }
-+                    Some(run) if run.conclusion.as_deref() != Some("success") => {
-+                        if self.run_failure(client, run).await?.is_none() {
-+                            return Err(user_error(format!(
-+                                "native build of v{version} for {} finished with {:?}: {}",
-+                                self.target(),
-+                                run.conclusion.as_deref().unwrap_or_default(),
-+                                run.html_url
-+                            )));
-+                        }
-+                        // Retried or given up on below, like any other run.
-+                        log::warn!(
-+                            "native auto-update: the build of v{version} failed: {}",
-+                            run.html_url
-+                        );
++                match latest_run.filter(|run| Some(run.id) != previous_run_id) {
++                    Some(run) => {
 +                        dispatched_after_run = None;
-+                        dispatch_polls = 0;
-+                        check_type = UpdateCheckType::Automatic;
++                        requested_run = Some(run.id);
++                        waited_run = Some(run.id);
 +                    }
-+                    _ => {
++                    None => {
 +                        dispatch_polls += 1;
 +                        if dispatch_polls > MAX_DISPATCH_POLLS {
 +                            return Err(user_error(format!(
-+                                "the native build of v{version} for {} did not publish its metadata, see {}",
++                                "GitHub did not start the requested native build of v{version} for {}, see {}",
 +                                self.target(),
 +                                self.actions_url()
 +                            )));
 +                        }
 +                        cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
++                        continue;
 +                    }
 +                }
-+                continue;
 +            }
 +
 +            if let Some(run) = latest_run {
 +                if run.is_active() {
 +                    waited_run = Some(run.id);
-+                    self.set_waiting(this, version, &run.html_url, cx);
++                    // A run that was already going counts as the retry.
++                    retry_requested = false;
++                    self.set_building(this, version, &run.html_url, cx);
 +                    cx.background_executor().timer(BUILD_POLL_INTERVAL).await;
 +                    continue;
 +                }
-+                if waited_run == Some(run.id)
-+                    && run.conclusion.as_deref() == Some("success")
-+                    && waited_run_polls < MAX_DISPATCH_POLLS
-+                {
-+                    waited_run_polls += 1;
-+                    cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
-+                    continue;
-+                }
-+                if run.conclusion.as_deref() != Some("success")
-+                    && !check_type.is_manual()
-+                    && self
-+                        .should_give_up(client, &runs, &self.published_at(client, version).await?)
-+                        .await?
-+                {
-+                    log::warn!(
-+                        "native auto-update: giving up on building v{version} for {}, installing the official release, which has no native updates. Last run: {}",
-+                        self.target(),
++                if run.conclusion.as_deref() == Some("success") {
++                    if waited_run == Some(run.id) && waited_run_polls < MAX_DISPATCH_POLLS {
++                        waited_run_polls += 1;
++                        cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
++                        continue;
++                    }
++                    if requested_run == Some(run.id) {
++                        return Err(user_error(format!(
++                            "the native build of v{version} for {} succeeded but did not publish its metadata: {}",
++                            self.target(),
++                            run.html_url
++                        )));
++                    }
++                } else if !retry_requested && self.is_run_of(client, run, version).await? {
++                    let failure = self.run_failure(client, run).await?;
++                    let changed = self
++                        .build_changed_since(client, run)
++                        .await
++                        .unwrap_or_else(|error| {
++                            log::warn!(
++                                "native auto-update: could not tell whether the build changed since {}: {error:#}",
++                                run.html_url
++                            );
++                            false
++                        });
++                    if !changed {
++                        log::warn!(
++                            "native auto-update: the build of v{version} for {} failed ({}), waiting for the user: {}",
++                            self.target(),
++                            if failure.retryable { "retryable" } else { "permanent" },
++                            run.html_url
++                        );
++                        this.update(cx, |this, cx| {
++                            this.status = AutoUpdateStatus::BuildFailed {
++                                version: version.clone(),
++                                failure,
++                            };
++                            cx.notify();
++                        });
++                        return Ok(None);
++                    }
++                    log::info!(
++                        "native auto-update: {} changed the build since the failed run {}, requesting it again",
++                        self.repository,
 +                        run.html_url
 +                    );
-+                    return Ok(None);
 +                }
 +            }
 +
 +            self.dispatch_build(client, version).await?;
++            retry_requested = false;
 +            dispatched_after_run = Some(latest_run.map(|run| run.id));
-+            self.set_waiting(this, version, &self.actions_url(), cx);
++            dispatch_polls = 0;
++            waited_run_polls = 0;
++            self.set_building(this, version, &self.actions_url(), cx);
 +            cx.background_executor().timer(DISPATCH_POLL_INTERVAL).await;
 +        }
 +    }
 +
-+    /// Upstream has no "building" state; an indeterminate download is the
-+    /// closest one it already shows.
-+    fn set_waiting(
++    fn set_building(
 +        &self,
 +        this: &Entity<AutoUpdater>,
 +        version: &Version,
@@ -867,12 +1009,12 @@ index 0000000..461d89e
 +        cx: &mut AsyncApp,
 +    ) {
 +        this.update(cx, |this, cx| {
-+            if !matches!(this.status, AutoUpdateStatus::Downloading { .. }) {
++            if !matches!(this.status, AutoUpdateStatus::Building { .. }) {
 +                log::info!("native auto-update: waiting for the build of v{version}: {run_url}");
 +            }
-+            this.status = AutoUpdateStatus::Downloading {
++            this.status = AutoUpdateStatus::Building {
 +                version: version.clone(),
-+                progress: None,
++                run_url: run_url.to_string(),
 +            };
 +            cx.notify();
 +        });
@@ -1277,110 +1419,158 @@ index 0000000..461d89e
 +                    conclusion: Some(conclusion.to_string()),
 +                })
 +                .collect(),
-+            check_run_url: String::new(),
 +        };
 +        assert_eq!(
 +            classify_failed_job(&job(&[
 +                ("Set up job", "success"),
 +                ("Apply patch", "failure")
 +            ])),
-+            Failure::Permanent
++            (Some("Apply patch"), false)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Bundle (macOS)", "failure")])),
-+            Failure::Permanent
++            (Some("Bundle (macOS)"), false)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Some new step", "failure")])),
-+            Failure::Permanent
++            (Some("Some new step"), false)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Clone Zed stable v1.30.2", "failure")])),
-+            Failure::Retryable
++            (Some("Clone Zed stable v1.30.2"), true)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Run actions/checkout@v4", "failure")])),
-+            Failure::Retryable
++            (Some("Run actions/checkout@v4"), true)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Download crates", "failure")])),
-+            Failure::Retryable
++            (Some("Download crates"), true)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[
 +                ("Download Rust toolchain", "success"),
 +                ("Check target CPU", "failure")
 +            ])),
-+            Failure::Permanent
++            (Some("Check target CPU"), false)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Bundle (macOS)", "timed_out")])),
-+            Failure::Retryable
++            (Some("Bundle (macOS)"), true)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Bundle (macOS)", "cancelled")])),
-+            Failure::Retryable
++            (None, true)
 +        );
 +    }
 +
 +    #[test]
-+    fn test_should_give_up() {
-+        // Run 1 fails to apply the patch, runs 2 and 3 time out and run 4 was
-+        // cancelled by someone.
-+        let client = http_client::FakeHttpClient::create(|request| async move {
-+            let body = match request.uri().path() {
-+                "/repos/owner/name/actions/runs/1/jobs" => {
-+                    r#"{"jobs":[{"conclusion":"failure","check_run_url":"https://test.example/1","steps":[{"name":"Apply patch","conclusion":"failure"}]}]}"#
-+                }
-+                "/repos/owner/name/actions/runs/2/jobs"
-+                | "/repos/owner/name/actions/runs/3/jobs" => {
-+                    r#"{"jobs":[{"conclusion":"cancelled","check_run_url":"https://test.example/timeout"}]}"#
-+                }
-+                "/repos/owner/name/actions/runs/4/jobs" => {
-+                    r#"{"jobs":[{"conclusion":"cancelled","check_run_url":"https://test.example/manual"}]}"#
-+                }
-+                "/timeout/annotations" => {
-+                    r#"[{"message":"The job has exceeded the maximum execution time of 6h0m0s"}]"#
-+                }
-+                "/manual/annotations" => r#"[{"message":"The operation was canceled."}]"#,
-+                path => panic!("unexpected request to {path}"),
-+            };
-+            Ok(http_client::Response::builder()
-+                .status(200)
-+                .body(body.into())
-+                .unwrap())
-+        });
-+        let config = NativeBuildConfig {
++    fn test_affects_build() {
++        assert!(affects_build("native-auto-update.patch"));
++        assert!(affects_build("scripts/apply-patch.sh"));
++        assert!(affects_build(".github/workflows/build.yml"));
++        assert!(!affects_build("README.md"));
++        assert!(!affects_build("worker.js"));
++        assert!(!affects_build("native-auto-update.patch.orig"));
++    }
++
++    fn test_config() -> NativeBuildConfig {
++        NativeBuildConfig {
 +            channel: Channel::Stable,
 +            repository: "owner/name".to_string(),
 +            cpu: "znver4".to_string(),
 +            request_url: None,
-+        };
-+        let run = |id, conclusion: &str| WorkflowRun {
++        }
++    }
++
++    fn completed_run(id: u64, conclusion: &str) -> WorkflowRun {
++        WorkflowRun {
 +            id,
 +            display_title: String::new(),
 +            status: "completed".to_string(),
 +            conclusion: Some(conclusion.to_string()),
-+            html_url: String::new(),
++            html_url: format!("https://github.com/owner/name/actions/runs/{id}"),
 +            created_at: "2026-11-02T00:00:00Z".to_string(),
-+        };
-+        let gives_up = |runs: &[WorkflowRun], published_at| {
-+            smol::block_on(config.should_give_up(&client, runs, published_at)).unwrap()
-+        };
-+        let published_at = "2026-11-01T00:00:00Z";
++            head_sha: format!("sha{id}"),
++            head_branch: "main".to_string(),
++        }
++    }
 +
-+        assert!(gives_up(&[run(1, "failure")], published_at));
-+        assert!(!gives_up(&[run(2, "cancelled")], published_at));
-+        assert!(gives_up(
-+            &[run(3, "cancelled"), run(2, "cancelled")],
-+            published_at
-+        ));
-+        assert!(!gives_up(
-+            &[run(4, "cancelled"), run(2, "cancelled")],
-+            published_at
-+        ));
-+        // Failures of an older version don't count.
-+        assert!(!gives_up(&[run(1, "failure")], "2026-11-03T00:00:00Z"));
++    fn json_response(body: &'static str) -> Result<http_client::Response<AsyncBody>> {
++        Ok(http_client::Response::builder()
++            .status(200)
++            .body(body.into())?)
++    }
++
++    #[test]
++    fn test_run_failure() {
++        // Run 1 fails to apply the patch, run 2 loses its runner, run 3 was
++        // cancelled (by someone or for running out of time) and run 4 fails to
++        // download crates in one job and to apply the patch in another.
++        let client = http_client::FakeHttpClient::create(|request| async move {
++            match request.uri().path() {
++                "/repos/owner/name/actions/runs/1/jobs" => json_response(
++                    r#"{"jobs":[{"conclusion":"failure","steps":[{"name":"Apply patch","conclusion":"failure"}]}]}"#,
++                ),
++                "/repos/owner/name/actions/runs/2/jobs" => {
++                    json_response(r#"{"jobs":[{"conclusion":"failure","steps":[]}]}"#)
++                }
++                "/repos/owner/name/actions/runs/3/jobs" => {
++                    json_response(r#"{"jobs":[{"conclusion":"cancelled"}]}"#)
++                }
++                "/repos/owner/name/actions/runs/4/jobs" => json_response(
++                    r#"{"jobs":[{"conclusion":"failure","steps":[{"name":"Download crates","conclusion":"failure"}]},{"conclusion":"failure","steps":[{"name":"Apply patch","conclusion":"failure"}]}]}"#,
++                ),
++                path => anyhow::bail!("unexpected request to {path}"),
++            }
++        });
++        let config = test_config();
++        let failure = |run: WorkflowRun| {
++            let failure = smol::block_on(config.run_failure(&client, &run))
++                .expect("classifying the run failed");
++            (failure.failed_step, failure.retryable)
++        };
++
++        assert_eq!(
++            failure(completed_run(1, "failure")),
++            (Some("Apply patch".to_string()), false)
++        );
++        assert_eq!(failure(completed_run(2, "failure")), (None, true));
++        assert_eq!(failure(completed_run(3, "cancelled")), (None, true));
++        assert_eq!(
++            failure(completed_run(4, "failure")),
++            (Some("Apply patch".to_string()), false)
++        );
++        assert_eq!(failure(completed_run(5, "timed_out")), (None, true));
++        assert_eq!(failure(completed_run(6, "startup_failure")), (None, true));
++        assert_eq!(failure(completed_run(7, "action_required")), (None, false));
++    }
++
++    #[test]
++    fn test_build_changed_since() {
++        // Since run 1 only the README changed, since run 2 the patch did too
++        // and run 3 was made from the latest commit.
++        let client = http_client::FakeHttpClient::create(|request| async move {
++            match request.uri().path() {
++                "/repos/owner/name/compare/sha1...main" => {
++                    json_response(r#"{"files":[{"filename":"README.md"}]}"#)
++                }
++                "/repos/owner/name/compare/sha2...main" => json_response(
++                    r#"{"files":[{"filename":"README.md"},{"filename":"native-auto-update.patch"}]}"#,
++                ),
++                "/repos/owner/name/compare/sha3...main" => json_response(r#"{"files":[]}"#),
++                path => anyhow::bail!("unexpected request to {path}"),
++            }
++        });
++        let config = test_config();
++        let changed = |id| {
++            smol::block_on(config.build_changed_since(&client, &completed_run(id, "failure")))
++                .expect("comparing the commits failed")
++        };
++
++        assert!(!changed(1));
++        assert!(changed(2));
++        assert!(!changed(3));
 +    }
 +
 +    #[test]
@@ -1394,3 +1584,156 @@ index 0000000..461d89e
 +        assert_eq!(nightly_build(&short_sha), None);
 +    }
 +}
+diff --git a/crates/title_bar/src/native_update.rs b/crates/title_bar/src/native_update.rs
+new file mode 100644
+index 0000000..bcee14d
+--- /dev/null
++++ b/crates/title_bar/src/native_update.rs
+@@ -0,0 +1,73 @@
++//! Title bar buttons for the statuses of native builds (see `native_release`
++//! in the auto_update crate), apart from upstream's so the patch barely
++//! touches `update_version.rs`.
++
++use auto_update::{AutoUpdater, BuildFailure};
++use gpui::{AnyElement, ClickEvent};
++use semver::Version;
++use ui::{UpdateButton, prelude::*};
++
++pub(crate) fn building(version: &Version, run_url: &str) -> AnyElement {
++    let run_url = run_url.to_string();
++    UpdateButton::new(IconName::LoadCircle, "Building Zed Update…")
++        .icon_animate(true)
++        .tooltip(format!(
++            "Building version {version} for this CPU on GitHub Actions, which can take several hours. Click to follow the build."
++        ))
++        .on_click(move |_, _, cx| cx.open_url(&run_url))
++        .into_any_element()
++}
++
++pub(crate) fn build_failed(
++    version: &Version,
++    failure: &BuildFailure,
++    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
++) -> AnyElement {
++    let reason = match &failure.failed_step {
++        Some(step) => format!("The build of version {version} for this CPU failed at \"{step}\"."),
++        None => format!("The build of version {version} for this CPU failed."),
++    };
++    let run_url = failure.run_url.clone();
++    let retry_button = UpdateButton::new(IconName::RotateCw, "Retry Build");
++    let retry_button = if failure.retryable {
++        retry_button
++            .tooltip("The build failed for a reason that may be temporary, like a network or GitHub error, so building it again may work.")
++            .on_click(|_, _, cx| {
++                if let Some(auto_updater) = AutoUpdater::get(cx) {
++                    auto_updater.update(cx, |auto_updater, cx| {
++                        auto_updater.retry_native_build(cx)
++                    });
++                }
++            })
++    } else {
++        // Shown anyway, so the user knows why there is nothing to retry.
++        retry_button
++            .disabled(true)
++            .tooltip("Building it again would fail the same way: this is not a temporary error, the zed-native-updater repository needs changes. Zed will build it by itself once they are made.")
++    };
++
++    h_flex()
++        .child(
++            UpdateButton::new(IconName::Warning, "Native Build Failed")
++                .icon_color(Color::Warning)
++                .tooltip(format!("{reason} Click to open the build log."))
++                .on_click(move |_, _, cx| cx.open_url(&run_url)),
++        )
++        .child(retry_button)
++        .child(
++            UpdateButton::new(IconName::Download, "Install Official")
++                .tooltip(
++                    "Installs the official Zed release instead. Later updates will be official too: to get native builds again, install a bootstrap build.",
++                )
++                .on_click(|_, _, cx| {
++                    if let Some(auto_updater) = AutoUpdater::get(cx) {
++                        auto_updater.update(cx, |auto_updater, cx| {
++                            auto_updater.install_official_release(cx)
++                        });
++                    }
++                })
++                .with_dismiss()
++                .on_dismiss(on_dismiss),
++        )
++        .into_any_element()
++}
+diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
+index ba50023..714f37e 100644
+--- a/crates/title_bar/src/title_bar.rs
++++ b/crates/title_bar/src/title_bar.rs
+@@ -1,4 +1,5 @@
+ mod application_menu;
++mod native_update;
+ pub mod collab;
+ mod onboarding_banner;
+ mod plan_chip;
+@@ -1177,6 +1178,8 @@ impl TitleBar {
+                 let auto_updater = auto_update::AutoUpdater::get(cx);
+                 let label = match auto_updater.map(|auto_update| auto_update.read(cx).status()) {
+                     Some(AutoUpdateStatus::Updated { .. }) => "Please restart Zed to Collaborate",
++                    Some(AutoUpdateStatus::Building { .. }) => "Updating...",
++                    Some(AutoUpdateStatus::BuildFailed { .. }) => "Please update Zed to Collaborate",
+                     Some(AutoUpdateStatus::Installing { .. })
+                     | Some(AutoUpdateStatus::Downloading { .. })
+                     | Some(AutoUpdateStatus::Checking) => "Updating...",
+diff --git a/crates/title_bar/src/update_version.rs b/crates/title_bar/src/update_version.rs
+index b5164b2..477a253 100644
+--- a/crates/title_bar/src/update_version.rs
++++ b/crates/title_bar/src/update_version.rs
+@@ -88,7 +88,32 @@ impl UpdateVersion {
+             AutoUpdateStatus::Updated { .. } => AutoUpdateStatus::Errored {
+                 error: Arc::new(anyhow!("Network timeout")),
+             },
+-            AutoUpdateStatus::Errored { .. } => AutoUpdateStatus::Idle,
++            AutoUpdateStatus::Errored { .. } => AutoUpdateStatus::Building {
++                version: Version::new(1, 99, 0),
++                run_url: "https://github.com".to_string(),
++            },
++            AutoUpdateStatus::Building { .. } => AutoUpdateStatus::BuildFailed {
++                version: Version::new(1, 99, 0),
++                failure: auto_update::BuildFailure {
++                    run_url: "https://github.com".to_string(),
++                    failed_step: Some("Download crates".to_string()),
++                    retryable: true,
++                },
++            },
++            AutoUpdateStatus::BuildFailed {
++                failure: auto_update::BuildFailure {
++                    retryable: true, ..
++                },
++                ..
++            } => AutoUpdateStatus::BuildFailed {
++                version: Version::new(1, 99, 0),
++                failure: auto_update::BuildFailure {
++                    run_url: "https://github.com".to_string(),
++                    failed_step: Some("Apply patch".to_string()),
++                    retryable: false,
++                },
++            },
++            AutoUpdateStatus::BuildFailed { .. } => AutoUpdateStatus::Idle,
+         };
+ 
+         self.status = next_state;
+@@ -172,6 +197,16 @@ impl Render for UpdateVersion {
+                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
+                     .into_any_element()
+             }
++            AutoUpdateStatus::Building { version, run_url } => {
++                crate::native_update::building(version, run_url)
++            }
++            AutoUpdateStatus::BuildFailed { version, failure } => {
++                crate::native_update::build_failed(
++                    version,
++                    failure,
++                    cx.listener(|this, _, _window, cx| this.dismiss(cx)),
++                )
++            }
+             AutoUpdateStatus::Idle | AutoUpdateStatus::Checking { .. } => Empty.into_any_element(),
+         }
+     }

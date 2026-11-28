@@ -46,10 +46,13 @@ env:
   CARGO_INCREMENTAL: "0"
 
 # Installed builds read the name of the step that failed to decide whether to
-# request the build again: RETRYABLE_STEPS in native_release.rs (inside
+# offer building again: RETRYABLE_STEPS in native_release.rs (inside
 # native-auto-update.patch) lists them, so keep it in sync when renaming steps.
-# Downloads go in their own "Download ..." steps, which are retried, apart from
-# the work that would fail the same way again.
+# Downloads go in their own "Download ..." steps, which can be retried, apart
+# from the work that would fail the same way again.
+# After a failure, installed builds request the build again by themselves once
+# a file listed in BUILD_PATHS (same file) changes, so add any new file the
+# build uses there.
 jobs:
   prepare:
     runs-on: ubuntu-latest

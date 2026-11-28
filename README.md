@@ -51,7 +51,8 @@ Is there a newer version?            no  → nothing to do
 Is it already built for your CPU?    yes → download it and offer "Restart to Update"
                                      no  ↓
 Ask GitHub to build it and wait      done → download it and offer "Restart to Update"
-                                     can't be built → download the official build
+("Building Zed Update…")             failed → show "Native Build Failed" and
+                                              let you choose what to do
 ```
 
 Everything else is the official Zed: settings, extensions, the installer and
@@ -59,9 +60,8 @@ how updates are installed.
 
 - Each build is shared: the first person with your CPU to need a version
   triggers the build, and everyone else with that CPU just downloads it.
-- If a version can't be built, you get the official one (see
-  [When a build fails](#when-a-build-fails)) instead of staying on an old
-  version.
+- If a version can't be built, Zed tells you and lets you install the official
+  one instead (see [When a build fails](#when-a-build-fails)).
 - On Nightly, upstream publishes a new version every 12 hours and a build
   takes several, so you will usually be a little behind the official Nightly.
   Once an update is ready, Zed doesn't request another one until you restart.
@@ -69,25 +69,40 @@ how updates are installed.
 
 ## When a build fails
 
-Zed looks at which step of the workflow failed:
+The title bar shows **Native Build Failed**, and nothing is installed until you
+choose. Clicking it opens the run on GitHub, and its tooltip names the step
+that failed. Next to it there are **Retry Build** and **Install Official**,
+and whether Retry Build can be used depends on that step:
 
-| Failure | What Zed does |
+| Failure | Retry Build |
 |---|---|
-| Network or GitHub trouble (runner setup or lost, checkout, disk cleanup, clone, any `Download …` step, publishing) or the 6 h time limit | Requests the build once more. If that one fails too, installs the official build |
-| Anything else: invalid CPU, the patch doesn't apply, compilation or packaging errors | Installs the official build |
+| Network or GitHub trouble (runner setup or lost, checkout, disk cleanup, clone, any `Download …` step, publishing), the 6 h time limit or a cancelled run | Enabled |
+| Anything else: invalid CPU, the patch doesn't apply, compilation or packaging errors | Disabled: building again would fail the same way until the repository is fixed, as its tooltip explains |
 
 Some of Zed's own build scripts download files while they compile or package.
 A network error there counts as a compilation or packaging error.
 
-A cancelled run, an unreachable GitHub or request service, or a successful run
-that publishes nothing don't trigger this: Zed stays on its version.
+- **Retry Build** requests the build again and goes back to "Building Zed
+  Update…".
+- **Install Official** downloads the official release, as official Zed would.
+  **The official build doesn't come back to native builds.** To return, install
+  a [bootstrap build](#getting-started) again.
 
-**The official build doesn't come back to native builds.** To return, install a
-[bootstrap build](#getting-started) again.
+Zed never requests a failed build again by itself, with two exceptions:
 
-"Check for Updates" requests the build once more before giving up, so use it
-after fixing the cause of a failure. Automatic checks that happen before the new
-build is running still see the old failure and install the official build.
+- **The repository fixed it.** On every check (at startup and then every hour,
+  or every 15 minutes on Nightly), Zed compares the commit the failed run was
+  made from with the repository's branch. If the patch, `scripts/` or
+  `build.yml` changed since, it requests the build again by itself. Other
+  changes, like this README, don't count. "Check for Updates" makes Zed notice
+  a fix right away.
+- **A newer version comes out.** Failures of an older version don't count, so
+  Zed requests the build of the new one as usual.
+
+None of this applies when Zed can't tell how the build went, and it stays on
+its version: a request service that rejects the request or a successful run
+that publishes nothing show "Failed to Update", and an unreachable GitHub is
+retried quietly on the next check, like any other network error.
 
 ## CPU detection
 
@@ -161,8 +176,9 @@ worker when a build is missing, and status checks go straight to GitHub.
 ## When upstream breaks the patch
 
 The job fails at the "Apply patch" step and GitHub notifies you by email.
-Installed builds that check for that version switch to the official build (see
-[When a build fails](#when-a-build-fails)), so update the patch soon:
+Installed builds that check for that version show "Native Build Failed" with
+**Retry Build** disabled (see [When a build fails](#when-a-build-fails)), so
+update the patch soon:
 
 ```bash
 bash scripts/regenerate-patch.sh 1.31.0   # moves .work/zed to v1.31.0 and applies the patch
@@ -171,17 +187,22 @@ bash scripts/regenerate-patch.sh          # regenerates native-auto-update.patch
 git commit -am "Update the patch for v1.31.0" && git push
 ```
 
-Then "Check for Updates" in a Zed that is still native requests the build again.
+Installed builds then notice the new patch on their next check and request the
+build by themselves.
+
+The patch covers `crates/auto_update` and, for the title bar buttons,
+`crates/title_bar`. In upstream's files it only adds lines and changes none, so
+that it keeps applying for as many versions as possible: keep it that way when
+resolving conflicts.
+
 The same patch is used for Stable and Nightly; to update it for Nightly, start
 with `bash scripts/regenerate-patch.sh nightly`.
 
 ## Known limitations
 
-- While it waits for a build, Zed says it is **downloading** the update, with no
-  progress, instead of saying it is building it. This can last several hours.
-  It is deliberate: Zed has no "building" status, and adding one would mean
-  changing more of its existing code. The patch touches the upstream crates as
-  little as possible so that it is unlikely to conflict with new Zed versions.
+- "Native Build Failed" disappears for a moment while Zed checks for updates,
+  and until the next check if that check fails (e.g. offline). Upstream Zed does
+  the same with "Restart to Update".
 - Free runners have 4 vCPUs (3 on Apple Silicon): a build takes several hours
   (the job limit is 6 h).
 - Binaries are not signed: SmartScreen (Windows) or Gatekeeper (macOS) may
