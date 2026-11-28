@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Linux and macOS part of bundle.ps1. Run from the Zed checkout.
+# Linux and macOS part of the Bundle step (bundle.ps1 is the Windows one): runs
+# the official bundle script from the Zed checkout and sets the outputs `path`
+# (from the workspace root) and `name` of the bundle.
 set -euo pipefail
 
 case "$TARGET_OS" in

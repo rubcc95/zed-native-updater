@@ -109,21 +109,27 @@ jobs:
       # default: without the NATIVE_REQUEST_URL variable, builds never request
       # new builds.
       ZED_NATIVE_REQUEST_URL: ${{ vars.NATIVE_REQUEST_URL }}
+    # PowerShell on Windows for Bundle, which can't go through bash there:
+    # Git's tools would shadow the Visual Studio ones in PATH. On Linux it
+    # can't go through PowerShell: cargo-about refuses to run under it. Every
+    # other step asks for bash.
     defaults:
       run:
-        shell: bash
+        shell: ${{ inputs.os == 'windows' && 'pwsh' || 'bash' }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: builder
 
       - name: Free disk space
+        shell: bash
         run: bash builder/scripts/free-disk-space.sh
 
       # By tag for stable, by commit for nightly: the `nightly` tag moves
       # twice a day, so it may no longer be the version resolved above.
       - id: clone
         name: Clone Zed ${{ env.CHANNEL }} v${{ needs.prepare.outputs.version }}
+        shell: bash
         run: |
           git init --quiet zed
           git -C zed fetch --quiet --depth 1 https://github.com/zed-industries/zed "$ZED_REF"
@@ -138,10 +144,12 @@ jobs:
 
       - id: patch
         name: Apply patch
+        shell: bash
         run: bash builder/scripts/apply-patch.sh zed builder/native-auto-update.patch
 
       - name: Download Rust toolchain
         working-directory: zed
+        shell: bash
         run: |
           rustup toolchain install
           rustup target add "$TRIPLE"
@@ -152,6 +160,7 @@ jobs:
 
       - name: Check target CPU
         working-directory: zed
+        shell: bash
         run: |
           rustc --version
           if rustc --print cfg --target "$TRIPLE" -C "target-cpu=$TARGET_CPU" 2>&1 | grep -q "not a recognized processor"; then
@@ -160,16 +169,19 @@ jobs:
           fi
 
       - name: Configure target-cpu
+        shell: bash
         run: bash builder/scripts/configure-cpu.sh zed
 
       - name: Download dependencies
         working-directory: zed
+        shell: bash
         run: bash ../builder/scripts/download-dependencies.sh
 
       # The bundle scripts install these themselves when missing. The version
       # and command are read from them; if they change, they just do it later.
       - name: Download build tools
         working-directory: zed
+        shell: bash
         run: |
           version=$(sed -n 's/^CARGO_ABOUT_VERSION="\([^"]*\)".*/\1/p' script/generate-licenses)
           if [[ -n "$version" ]]; then
@@ -188,6 +200,7 @@ jobs:
 
       - name: Download crates
         working-directory: zed
+        shell: bash
         run: |
           targets=(--target "$TRIPLE")
           if [[ "$TARGET_OS" == linux ]]; then
@@ -197,9 +210,8 @@ jobs:
 
       - id: bundle
         name: Bundle
-        shell: pwsh
         working-directory: zed
-        run: ../builder/scripts/bundle.ps1
+        run: ${{ inputs.os == 'windows' && '../builder/scripts/bundle.ps1' || 'bash ../builder/scripts/bundle.sh' }}
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4
