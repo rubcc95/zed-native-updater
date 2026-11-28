@@ -22,4 +22,4 @@ else
     exit 1
 fi
 
-echo "PATCH_SHA256=$(sha256sum < "$patch_file" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+echo "sha256=$(sha256sum < "$patch_file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

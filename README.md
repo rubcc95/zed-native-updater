@@ -76,7 +76,7 @@ and whether Retry Build can be used depends on that step:
 
 | Failure | Retry Build |
 |---|---|
-| Network or GitHub trouble (runner setup or lost, checkout, disk cleanup, clone, any `Download …` step, publishing), the 6 h time limit or a cancelled run | Enabled |
+| Network or GitHub trouble (runner setup or lost, checkout, disk cleanup, clone, any `Download …` step, uploading the bundle, publishing), the 6 h time limit or a cancelled run | Enabled |
 | Anything else: invalid CPU, the patch doesn't apply, compilation or packaging errors | Disabled: building again would fail the same way until the repository is fixed, as its tooltip explains |
 
 Some of Zed's own build scripts download files while they compile or package.

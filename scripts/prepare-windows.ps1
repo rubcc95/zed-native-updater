@@ -23,5 +23,5 @@ $hostArch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitect
 $makeAppx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\$hostArch\makeappx.exe" -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $makeAppx) { throw "makeappx.exe (Windows SDK) was not found" }
-$makeAppx.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+$env:Path = "$($makeAppx.DirectoryName);$env:Path"
 Write-Output "makeappx: $($makeAppx.FullName)"

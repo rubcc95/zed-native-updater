@@ -28,8 +28,9 @@ on:
         type: choice
         options: [stable, nightly]
 
+# Only the publish job can write: the build job runs third-party code.
 permissions:
-  contents: write
+  contents: read
 
 # Only one run per target at a time. Later runs wait and finish in seconds
 # because the asset will already be published.
@@ -93,13 +94,14 @@ jobs:
     if: needs.prepare.outputs.skip != 'true'
     runs-on: ${{ needs.prepare.outputs.runner }}
     timeout-minutes: 360
+    outputs:
+      zed_commit: ${{ steps.clone.outputs.commit }}
+      patch_sha256: ${{ steps.patch.outputs.sha256 }}
+      bundle_name: ${{ steps.bundle.outputs.name }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TRIPLE: ${{ needs.prepare.outputs.triple }}
       ZED_REF: ${{ needs.prepare.outputs.zed_ref }}
-      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-      METADATA_PATH: ${{ needs.prepare.outputs.metadata_path }}
-      ASSET_STEM: ${{ needs.prepare.outputs.asset_stem }}
       ZED_NATIVE_REPO: ${{ github.repository }}
       ZED_NATIVE_CPU: ${{ inputs.cpu }}
       # Build request service (worker.js), embedded so installed builds can ask
@@ -111,34 +113,22 @@ jobs:
       run:
         shell: bash
     steps:
-      # Free runners only guarantee 14 GB of free disk and a release build of
-      # Zed needs considerably more.
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
-          sudo docker image prune --all --force || true
-          df -h /
-
-      - name: Free disk space (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sudo rm -rf ~/Library/Android /Library/Developer/CoreSimulator/Profiles/Runtimes /Users/runner/hostedtoolcache || true
-          xcrun simctl delete all || true
-          df -h /
-
       - uses: actions/checkout@v4
         with:
           path: builder
 
+      - name: Free disk space
+        run: bash builder/scripts/free-disk-space.sh
+
       # By tag for stable, by commit for nightly: the `nightly` tag moves
       # twice a day, so it may no longer be the version resolved above.
-      - name: Clone Zed ${{ env.CHANNEL }} v${{ needs.prepare.outputs.version }}
+      - id: clone
+        name: Clone Zed ${{ env.CHANNEL }} v${{ needs.prepare.outputs.version }}
         run: |
           git init --quiet zed
           git -C zed fetch --quiet --depth 1 https://github.com/zed-industries/zed "$ZED_REF"
           git -C zed checkout --quiet FETCH_HEAD
-          echo "ZED_COMMIT=$(git -C zed rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "commit=$(git -C zed rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # What upstream does for its nightly builds: the bundle scripts and
           # the app (name, icon, auto-update channel) follow this file.
           if [[ "$CHANNEL" == nightly ]]; then
@@ -146,7 +136,8 @@ jobs:
           fi
           echo "Channel: $(cat zed/crates/zed/RELEASE_CHANNEL), commit $(git -C zed rev-parse HEAD)"
 
-      - name: Apply patch
+      - id: patch
+        name: Apply patch
         run: bash builder/scripts/apply-patch.sh zed builder/native-auto-update.patch
 
       - name: Download Rust toolchain
@@ -171,32 +162,9 @@ jobs:
       - name: Configure target-cpu
         run: bash builder/scripts/configure-cpu.sh zed
 
-      - name: Download dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Download dependencies
         working-directory: zed
-        run: |
-          ./script/linux
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 18
-          if [[ "$TARGET_ARCH" == aarch64 ]]; then
-            # For the compiler-rt builtins, see the bundle step. The SME
-            # routines are only in compiler-rt >= 19: the LLVM 18 jammy
-            # packages don't ship them, so we take only libclang-rt-19-dev and
-            # keep clang-18 as the compiler.
-            echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-19 main" \
-              | sudo tee /etc/apt/sources.list.d/llvm-19.list > /dev/null
-            sudo apt-get update
-            sudo apt-get install -y libclang-rt-19-dev
-          fi
-          ./script/download-wasi-sdk
-
-      - name: Download Inno Setup (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup -y --no-progress
-          }
+        run: bash ../builder/scripts/download-dependencies.sh
 
       # The bundle scripts install these themselves when missing. The version
       # and command are read from them; if they change, they just do it later.
@@ -227,59 +195,50 @@ jobs:
           fi
           cargo fetch "${targets[@]}"
 
-      - name: Bundle (Linux)
-        if: runner.os == 'Linux'
-        working-directory: zed
-        env:
-          # No debug info: it doesn't affect performance and saves a lot of disk and link time.
-          CARGO_PROFILE_RELEASE_DEBUG: "false"
-        run: |
-          export CC=clang-18 CXX=clang++-18 LLD=/usr/bin/ld.lld-18
-          if [[ "$TARGET_ARCH" == aarch64 ]]; then
-            # The prebuilt libwebrtc has SME code (rotate_sme.o) that needs
-            # __arm_tpidr2_save. Upstream gets it from a newer libgcc_s (their
-            # Ubuntu 20.04 setup adds a toolchain PPA); we link LLVM's
-            # compiler-rt builtins statically instead, which also avoids
-            # requiring a newer libgcc_s at runtime.
-            builtins=$(dpkg -L libclang-rt-19-dev | grep '/linux/libclang_rt\.builtins-aarch64\.a$' || true)
-            [[ -n "$builtins" && -f "$builtins" ]] || { echo "::error::compiler-rt 19 builtins not found"; exit 1; }
-            for sym in __arm_tpidr2_save __arm_tpidr2_restore; do
-              nm --defined-only "$builtins" 2>/dev/null | grep -qE " [TW] ${sym}\$" \
-                || { echo "::error::$builtins does not define $sym"; exit 1; }
-            done
-            sed -i "s|^rustflags = \[\"-C\", \"target-cpu=${TARGET_CPU}\"\]$|rustflags = [\"-C\", \"target-cpu=${TARGET_CPU}\", \"-C\", \"link-arg=${builtins}\"]|" .cargo/bundle-config.toml
-            grep -qF "link-arg=${builtins}" .cargo/bundle-config.toml \
-              || { echo "::error::could not add compiler-rt to .cargo/bundle-config.toml"; exit 1; }
-            tail -n 3 .cargo/bundle-config.toml
-          fi
-          ./script/bundle-linux --skip-sentry
-          echo "BUNDLE_PATH=zed/target/release/zed-linux-$(uname -m).tar.gz" >> "$GITHUB_ENV"
-
-      - name: Bundle (macOS)
-        if: runner.os == 'macOS'
-        working-directory: zed
-        run: |
-          ./script/bundle-mac "$TRIPLE"
-          echo "BUNDLE_PATH=zed/target/${TRIPLE}/release/Zed-${TARGET_ARCH}.dmg" >> "$GITHUB_ENV"
-
-      - name: Prepare environment (Windows)
-        if: runner.os == 'Windows'
+      - id: bundle
+        name: Bundle
         shell: pwsh
         working-directory: zed
-        run: ../builder/scripts/prepare-windows.ps1
+        run: ../builder/scripts/bundle.ps1
 
-      - name: Bundle (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        working-directory: zed
-        run: |
-          ./script/bundle-windows.ps1 -Architecture $env:TARGET_ARCH
-          "BUNDLE_PATH=zed/target/Zed-$($env:TARGET_ARCH).exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: ${{ steps.bundle.outputs.path }}
+          if-no-files-found: error
+          # Already compressed.
+          compression-level: 0
+          # Only needed until the publish job takes it, or is run again.
+          retention-days: 3
+          overwrite: true
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      METADATA_PATH: ${{ needs.prepare.outputs.metadata_path }}
+      ASSET_STEM: ${{ needs.prepare.outputs.asset_stem }}
+      ZED_COMMIT: ${{ needs.build.outputs.zed_commit }}
+      PATCH_SHA256: ${{ needs.build.outputs.patch_sha256 }}
+      BUNDLE_PATH: bundle/${{ needs.build.outputs.bundle_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: bundle
+          path: bundle
 
       - name: Create asset and metadata
-        run: bash builder/scripts/make-assets.sh
+        run: bash scripts/make-assets.sh
 
       - name: Publish to release ${{ needs.prepare.outputs.release_tag }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash builder/scripts/publish.sh
+        run: bash scripts/publish.sh

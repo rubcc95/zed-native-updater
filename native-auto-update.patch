@@ -71,10 +71,10 @@ index 38324d5..bb06c5b 100644
          let newer_version = Self::check_if_fetched_version_is_newer(
 diff --git a/crates/auto_update/src/native_release.rs b/crates/auto_update/src/native_release.rs
 new file mode 100644
-index 0000000..ea49c55
+index 0000000..9baf6be
 --- /dev/null
 +++ b/crates/auto_update/src/native_release.rs
-@@ -0,0 +1,1509 @@
+@@ -0,0 +1,1510 @@
 +//! Native builds: swaps the official release for one compiled for this CPU by
 +//! the zed-native-updater workflow, building it on GitHub Actions if needed.
 +//!
@@ -129,6 +129,7 @@ index 0000000..ea49c55
 +    "Free disk space",
 +    "Clone Zed",
 +    "Download",
++    "Upload bundle",
 +    "Publish to release",
 +];
 +// Files of the zed-native-updater repository the build depends on. A change
@@ -1428,8 +1429,8 @@ index 0000000..ea49c55
 +            (Some("Apply patch"), false)
 +        );
 +        assert_eq!(
-+            classify_failed_job(&job(&[("Bundle (macOS)", "failure")])),
-+            (Some("Bundle (macOS)"), false)
++            classify_failed_job(&job(&[("Bundle", "failure")])),
++            (Some("Bundle"), false)
 +        );
 +        assert_eq!(
 +            classify_failed_job(&job(&[("Some new step", "failure")])),
@@ -1455,11 +1456,11 @@ index 0000000..ea49c55
 +            (Some("Check target CPU"), false)
 +        );
 +        assert_eq!(
-+            classify_failed_job(&job(&[("Bundle (macOS)", "timed_out")])),
-+            (Some("Bundle (macOS)"), true)
++            classify_failed_job(&job(&[("Bundle", "timed_out")])),
++            (Some("Bundle"), true)
 +        );
 +        assert_eq!(
-+            classify_failed_job(&job(&[("Bundle (macOS)", "cancelled")])),
++            classify_failed_job(&job(&[("Bundle", "cancelled")])),
 +            (None, true)
 +        );
 +    }
