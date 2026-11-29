@@ -5,9 +5,12 @@ set -euo pipefail
 
 case "$TARGET_OS" in
     linux)
-        ./script/linux
+        [[ -f /.dockerenv ]] || { echo "::error::not running in the build container (start-build-env.sh)"; exit 1; }
+        # First: on Ubuntu 20.04 script/linux installs clang-18 and lld-18,
+        # which only apt.llvm.org has.
         wget -q https://apt.llvm.org/llvm.sh
         sudo bash llvm.sh 18
+        ./script/linux
         if [[ "$TARGET_ARCH" == aarch64 ]]; then
             # For the compiler-rt builtins, see bundle.sh. The SME routines are
             # only in compiler-rt >= 19: the LLVM 18 jammy packages don't ship

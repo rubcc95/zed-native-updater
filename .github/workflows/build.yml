@@ -66,6 +66,7 @@ jobs:
       release_tag: ${{ steps.validate.outputs.release_tag }}
       metadata_path: ${{ steps.validate.outputs.metadata_path }}
       asset_stem: ${{ steps.validate.outputs.asset_stem }}
+      official_url: ${{ steps.validate.outputs.official_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,14 +74,18 @@ jobs:
         name: Download the latest Zed version
         run: |
           set -euo pipefail
-          version=$(curl -fsSL "https://cloud.zed.dev/releases/${CHANNEL}/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}" | jq -r .version)
-          # A single line; validate-inputs.sh checks the format.
+          response=$(curl -fsSL "https://cloud.zed.dev/releases/${CHANNEL}/latest/asset?asset=zed&os=${TARGET_OS}&arch=${TARGET_ARCH}")
+          version=$(jq -r .version <<<"$response")
+          url=$(jq -r .url <<<"$response")
+          # Single lines; validate-inputs.sh checks the format.
           echo "version=${version//$'\n'/ }" >> "$GITHUB_OUTPUT"
+          echo "official_url=${url//$'\n'/ }" >> "$GITHUB_OUTPUT"
 
       - id: validate
         name: Validate inputs
         env:
           LATEST_VERSION: ${{ steps.latest.outputs.version }}
+          OFFICIAL_URL: ${{ steps.latest.outputs.official_url }}
         run: bash scripts/validate-inputs.sh
 
       - id: existing
@@ -124,6 +129,22 @@ jobs:
       - name: Free disk space
         shell: bash
         run: bash builder/scripts/free-disk-space.sh
+
+      # Linux builds in Ubuntu 20.04, like upstream (see start-build-env.sh).
+      # Every bash step after this one runs inside that container.
+      - name: Download build image
+        if: inputs.os == 'linux'
+        shell: bash
+        run: bash builder/scripts/start-build-env.sh
+
+      - name: Download official build
+        shell: bash
+        env:
+          OFFICIAL_URL: ${{ needs.prepare.outputs.official_url }}
+        run: |
+          mkdir -p official
+          curl -fsSL --retry 3 -o "official/${OFFICIAL_URL##*/}" "$OFFICIAL_URL"
+          ls -l official
 
       # By tag for stable, by commit for nightly: the `nightly` tag moves
       # twice a day, so it may no longer be the version resolved above.
@@ -212,6 +233,15 @@ jobs:
         name: Bundle
         working-directory: zed
         run: ${{ inputs.os == 'windows' && '../builder/scripts/bundle.ps1' || 'bash ../builder/scripts/bundle.sh' }}
+
+      # Fails if the build needs anything from the user's system that the
+      # official build of the same version doesn't: then it isn't published.
+      - name: Check against official build
+        env:
+          # On the runner: on Linux it runs the build in a clean Ubuntu 20.04.
+          BUILD_ENV_HOST: "1"
+          BUNDLE_PATH: ${{ steps.bundle.outputs.path }}
+        run: ${{ inputs.os == 'windows' && './builder/scripts/check-abi.ps1' || 'bash builder/scripts/check-abi.sh' }}
 
       - name: Upload bundle
         uses: actions/upload-artifact@v4

@@ -55,6 +55,12 @@ case "$CHANNEL" in
     *) fail "unsupported channel: '$CHANNEL'" ;;
 esac
 
+# The official build of that same version (from the same API response): the
+# build is checked against it (check-abi.sh).
+official_url=$OFFICIAL_URL
+[[ "$official_url" =~ ^https://[A-Za-z0-9.-]+/[A-Za-z0-9._+/-]+$ ]] \
+    || fail "unexpected official asset URL from the Zed API: '$official_url'"
+
 # Ask LLVM directly instead of matching `--print target-cpus`, which omits
 # aliases that are still accepted (e.g. apple-m1). The target's std is not needed.
 if rustc --print cfg --target "$triple" -C "target-cpu=$TARGET_CPU" 2>&1 | grep -q "not a recognized processor"; then
@@ -69,6 +75,7 @@ fi
     echo "release_tag=$release_tag"
     echo "metadata_path=$metadata_path"
     echo "asset_stem=$asset_stem"
+    echo "official_url=$official_url"
 } >> "$GITHUB_OUTPUT"
 {
     echo "VERSION=$version"

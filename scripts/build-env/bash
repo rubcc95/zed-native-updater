@@ -1,0 +1,22 @@
+#!/bin/bash
+# Stands in for bash on Linux once start-build-env.sh has put this directory
+# first in PATH: the runner looks bash up in PATH for every bash step, so they
+# all run in the build container, with the same working directory, unchanged.
+# Steps with BUILD_ENV_HOST set run on the runner instead.
+if [[ -n "${BUILD_ENV_HOST:-}" ]]; then
+    exec /bin/bash "$@"
+fi
+
+# Only what the steps use: the runner's PATH, HOME, tool paths... would break
+# the container. `-e NAME` takes the value from this environment.
+env_args=()
+while read -r var; do
+    case "$var" in
+        GITHUB_* | RUNNER_* | TARGET_* | ZED_* | OFFICIAL_* | CARGO_TERM_* | CARGO_PROFILE_* | \
+            CARGO_INCREMENTAL | CI | CHANNEL | VERSION | TRIPLE)
+            env_args+=(-e "$var")
+            ;;
+    esac
+done < <(compgen -e)
+
+exec docker exec "${env_args[@]}" -w "$PWD" zed-build bash "$@"

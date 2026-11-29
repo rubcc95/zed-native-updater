@@ -6,6 +6,7 @@ set -euo pipefail
 
 case "$TARGET_OS" in
     linux)
+        [[ -f /.dockerenv ]] || { echo "::error::not running in the build container (start-build-env.sh)"; exit 1; }
         # No debug info: it doesn't affect performance and saves a lot of disk and link time.
         export CARGO_PROFILE_RELEASE_DEBUG=false
         export CC=clang-18 CXX=clang++-18 LLD=/usr/bin/ld.lld-18
