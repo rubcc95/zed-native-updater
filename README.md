@@ -23,6 +23,18 @@ and installs it.
    Bootstrap builds target the baseline of each architecture, so they run on
    any machine Zed supports.
 
+   On **Linux**, one command does it, the same way as Zed's official
+   `install.sh` (into `~/.local/zed.app`, replacing an official installation
+   made that way, with the `zed` command and the menu entry):
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/rubcc95/zed-native-updater/main/install.sh | sh
+   ```
+
+   Add `ZED_CHANNEL=nightly` before `sh` for Zed Nightly. A Zed installed
+   with a package manager (apt, pacman, Flatpak, Snap) is not replaced: the
+   script warns about it.
+
    For **Zed Nightly**, take the same build from the
    [`nightly` release](https://github.com/rubcc95/zed-native-updater/releases/tag/nightly)
    instead (its name ends in `-nightly.<number>`). It installs as
