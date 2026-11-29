@@ -7,9 +7,32 @@ and installs it.
 
 ## Getting started
 
-1. Download the **bootstrap build** for your system from the
-   [latest release](https://github.com/rubcc95/zed-native-updater/releases)
-   and install it over your current Zed (your settings are kept):
+1. Install the **bootstrap build** for your system over your current Zed
+   (your settings and extensions are kept).
+
+   **Linux and macOS**: one command, which works like Zed's official
+   `install.sh` and so replaces an official installation:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/rubcc95/zed-native-updater/main/install.sh | sh
+   ```
+
+   - Linux: into `~/.local/zed.app`, with the `zed` command and the menu entry.
+   - macOS: into `/Applications`, with the `zed` command. Installed this way,
+     Gatekeeper doesn't stop it although it is not signed by Zed Industries.
+
+   For **Zed Nightly**, run it with `ZED_CHANNEL=nightly` (`... | ZED_CHANNEL=nightly sh`):
+   it installs as "Zed Nightly", next to your stable Zed.
+
+   A Zed installed with a package manager (apt, pacman, Flatpak, Snap) is not
+   replaced, and Homebrew may put the official build back on `brew upgrade`:
+   the script warns about both.
+
+   **Windows**, or to install by hand: download the asset for your system from
+   the [latest release](https://github.com/rubcc95/zed-native-updater/releases)
+   (for Nightly, from the
+   [`nightly` release](https://github.com/rubcc95/zed-native-updater/releases/tag/nightly),
+   whose names end in `-nightly.<number>`):
 
    | System | Asset |
    |---|---|
@@ -22,23 +45,6 @@ and installs it.
 
    Bootstrap builds target the baseline of each architecture, so they run on
    any machine Zed supports.
-
-   On **Linux**, one command does it, the same way as Zed's official
-   `install.sh` (into `~/.local/zed.app`, replacing an official installation
-   made that way, with the `zed` command and the menu entry):
-
-   ```sh
-   curl -fsSL https://raw.githubusercontent.com/rubcc95/zed-native-updater/main/install.sh | sh
-   ```
-
-   Add `ZED_CHANNEL=nightly` before `sh` for Zed Nightly. A Zed installed
-   with a package manager (apt, pacman, Flatpak, Snap) is not replaced: the
-   script warns about it.
-
-   For **Zed Nightly**, take the same build from the
-   [`nightly` release](https://github.com/rubcc95/zed-native-updater/releases/tag/nightly)
-   instead (its name ends in `-nightly.<number>`). It installs as
-   "Zed Nightly", next to your stable Zed.
 
 2. That's it. As soon as Zed starts it detects your CPU and, if it is more
    specific than the bootstrap's, fetches (or requests) the same version built
