@@ -38,6 +38,6 @@ in_env 'apt-get update && apt-get install -y --no-install-recommends \
 in_env 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none'
 # The checkouts belong to the runner's user, not to root.
 in_env 'git config --global --add safe.directory "*"'
-in_env 'grep PRETTY_NAME /etc/os-release; ldd --version | head -n 1'
+in_env 'grep PRETTY_NAME /etc/os-release; ldd --version | sed -n 1p'
 
 echo "$(cd "$(dirname "$0")" && pwd)/build-env" >> "$GITHUB_PATH"
