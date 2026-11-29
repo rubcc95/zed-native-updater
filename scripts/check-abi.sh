@@ -17,7 +17,7 @@ fail() {
     errors=$((errors + 1))
 }
 
-official=$(find official -maxdepth 1 -type f | head -n 1)
+official=$(find official -maxdepth 1 -type f -print -quit)
 [[ -n "$official" ]] || { echo "::error::no official build in official/"; exit 1; }
 [[ -f "$BUNDLE_PATH" ]] || { echo "::error::bundle $BUNDLE_PATH does not exist"; exit 1; }
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/abi.XXXXXX")
@@ -159,7 +159,7 @@ check_linux() {
 macos_requirements() {
     local app=$1 file
     find "$app" -type f | while read -r file; do
-        file -b "$file" | grep -q '^Mach-O' || continue
+        [[ "$(file -b "$file")" == Mach-O* ]] || continue
         otool -l "$file" | awk '
             /cmd LC_LOAD_DYLIB$/ || /cmd LC_REEXPORT_DYLIB$/ { t = "strong" }
             /cmd LC_LOAD_WEAK_DYLIB$/ || /cmd LC_LAZY_LOAD_DYLIB$/ { t = "weak" }
@@ -182,7 +182,7 @@ check_macos() {
     hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$work/official" "$official" >/dev/null
     trap 'hdiutil detach "$work/ours" >/dev/null || true; hdiutil detach "$work/official" >/dev/null || true' EXIT
     local ours off
-    off=$(find "$work/official" -maxdepth 1 -name '*.app' | head -n 1)
+    off=$(find "$work/official" -maxdepth 1 -name '*.app' -print -quit)
     ours="$work/ours/$(basename "$off")"
     [[ -d "$ours" ]] || { echo "::error::the bundle has no $(basename "$off"), like the official one"; exit 1; }
 

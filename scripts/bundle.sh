@@ -19,7 +19,7 @@ case "$TARGET_OS" in
             builtins=$(dpkg -L libclang-rt-19-dev | grep '/linux/libclang_rt\.builtins-aarch64\.a$' || true)
             [[ -n "$builtins" && -f "$builtins" ]] || { echo "::error::compiler-rt 19 builtins not found"; exit 1; }
             for sym in __arm_tpidr2_save __arm_tpidr2_restore; do
-                nm --defined-only "$builtins" 2>/dev/null | grep -qE " [TW] ${sym}\$" \
+                nm --defined-only "$builtins" 2>/dev/null | grep -E " [TW] ${sym}\$" >/dev/null \
                     || { echo "::error::$builtins does not define $sym"; exit 1; }
             done
             sed -i "s|^rustflags = \[\"-C\", \"target-cpu=${TARGET_CPU}\"\]$|rustflags = [\"-C\", \"target-cpu=${TARGET_CPU}\", \"-C\", \"link-arg=${builtins}\"]|" .cargo/bundle-config.toml
