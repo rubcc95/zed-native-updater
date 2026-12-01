@@ -1,0 +1,12 @@
+{
+  "version": "1.30.2",
+  "channel": "stable",
+  "os": "windows",
+  "arch": "x86_64",
+  "cpu": "skylake",
+  "asset": "zed-windows-x86_64-skylake.exe",
+  "asset_sha256": "9cdf75131dd590f92ad568ef135b7f4ac5dacd2e94d68f35dd91fb63990febfe",
+  "zed_commit": "610ea4b8de1c6e887f03563f067278002f41256e",
+  "patch_sha256": "352fc30092f48f147792aef4ae8adf09a5bd612ac6888787f921838088e78919",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/46598737272"
+}
