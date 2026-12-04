@@ -1,0 +1,12 @@
+{
+  "version": "1.31.0",
+  "channel": "stable",
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu": "znver1",
+  "asset": "zed-linux-x86_64-znver1.tar.gz",
+  "asset_sha256": "316c9cab2d75d2c238dfd9ae8b9d53dffbf165b01852fb775948e2ad7a390492",
+  "zed_commit": "d62d34e7670e83f6972ce583a54530bab66e8d9e",
+  "patch_sha256": "352fc30092f48f147792aef4ae8adf09a5bd612ac6888787f921838088e78919",
+  "run_url": "https://github.com/rubcc95/zed-native-updater/actions/runs/47378940852"
+}
